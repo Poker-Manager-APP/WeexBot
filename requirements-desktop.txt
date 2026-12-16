@@ -1,0 +1,4 @@
+# Only needed to build the Windows program (WeexBot.exe). The bot itself needs only requirements.txt.
+pyinstaller>=6.0
+pystray>=0.19
+pillow>=10.0

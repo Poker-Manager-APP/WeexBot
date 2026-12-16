@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0f1115">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Trading bot">
+<link rel="manifest" href="manifest.json" crossorigin="use-credentials">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="icon" href="icon-192.png">
+<link rel="stylesheet" href="app.css">
+<title>Trading bot</title>
+</head>
+<body>
+<header><h1>Trading bot</h1><div><span id="age" class="tag">connecting</span> <span id="exch" class="tag" hidden></span> <span id="mode" class="tag"></span></div></header>
+<main id="main"><div class="card empty">Connecting to the bot.</div></main>
+<nav id="tabs" hidden>
+<button data-act="tab" data-tab="overview" class="on">Futures</button>
+<button data-act="tab" data-tab="strategies">Strategies</button>
+<button data-act="tab" data-tab="market">Markets</button>
+<button data-act="tab" data-tab="rules">Settings</button>
+<button data-act="tab" data-tab="log">History</button>
+</nav>
+<div id="sheet" hidden><div id="sheetbox" role="dialog" aria-modal="true"></div></div>
+<div id="toast" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>

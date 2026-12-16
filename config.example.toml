@@ -1,0 +1,72 @@
+# Built-in starting defaults. The bot copies this file into its settings folder on first run.
+# You do not need to edit it: everything here is changed in the app (Settings tab) and remembered there.
+
+# The mode the bot starts in until you pick one in the app (Rules > Mode): paper | dry_run | live
+mode = "paper"
+poll_seconds = 30
+lock_hours = 0                  # optional. Above 0: changes that loosen the money rules wait this many hours before applying.
+
+[account]
+base_stake_usdt = 1500          # the trading bankroll. Everything above it is what gets banked.
+wallet_includes_upnl = false    # leave false unless the app's equity differs from the exchange's own app by exactly your open P&L
+
+[fees]                          # used by paper mode and by every strategy's scoreboard. Fractions: 0.05% = 0.0005
+                                # These are the WEEX rates. Change them in the app if yours differ.
+taker = 0.00055
+maker = 0.00018
+slippage = 0.0002
+funding_per_day = 0.0003
+
+# One block per strategy. More can be added from the app. `trade = false` means watch only:
+# the signal is scored on the scoreboard and no order is sent.
+[[strategies]]
+name = "BTC trend"
+kind = "ema_trend"              # ema_trend | breakout | macd | rsi | bollinger | confluence | drop_reversal | ai
+symbol = "BTC/USDT:USDT"        # do not trade this market by hand while a strategy trades it
+timeframe = "1d"
+fast = 10
+slow = 30
+long_only = true
+trade = true
+leverage = 1.5                  # position size = 1.5 x account equity
+exchange_leverage = 2           # leverage setting on the exchange for this market (isolated). Must be above `leverage`.
+outage_stop_pct = 0.25          # exchange-side stop 25% from entry, in case the bot is offline. 0 = none
+
+[[strategies]]
+name = "Ladder BTC"
+kind = "ladder"                 # buy a fast drop, sale order above the average price, re-buy lower in fixed steps
+symbol = "BTC/USDT:USDT"
+drop_pct = 0.03                 # a 3% fall ...
+drop_minutes = 60               # ... inside 60 minutes starts a ladder
+ladder_tp = 0.02                # sale order 2% above the average buying price
+ladder_step = 0.02              # re-buy after each further 2% fall ...
+ladder_adds = 2                 # ... at most 2 times
+ladder_mult = 1.0               # each re-buy the same size as the one before
+ladder_hours = 72               # still open after 72 hours: sold at the market price
+cooldown_minutes = 1440         # one ladder per day
+risk_pct = 0.20                 # 20% of the account is set aside for the whole ladder. That is the most it can lose.
+exchange_leverage = 3           # at 3x no tested ladder was liquidated
+trade = false                   # starts by watching only; press "Start trading" in the app
+
+[guard]
+goal_multiple = 1.5             # equity reaches base x 1.5 -> close everything, bank the profit, restart from base
+floor_on = true                 # the account trailing stop. false = it never fires; the three settings below are then not used
+floor_arm_multiple = 1.2        # once the account's high passes base x 1.2 ...
+floor_trail_pct = 0.20          # ... a 20% fall from that high closes everything and banks what is above base
+floor_cooldown_hours = 24       # no new entries for this long after the floor fires
+max_account_leverage = 2.0      # all positions together may not exceed 2 x equity
+max_position_leverage = 2.0     # any one position may not exceed 2 x equity
+foreign_positions = "cap"       # positions you open by hand that break the caps: cap (cut back) | alert | ignore
+
+[bank]
+min_bank_usdt = 10              # at the account TP or trailing stop: less than this above the starting balance is not reported
+
+[dashboard]
+host = "127.0.0.1"              # this computer only. Reach it from your phone through an https tunnel (see README).
+                                # "0.0.0.0" opens it to your home network over plain http (keys and mode stay locked there).
+port = 8787
+session_hours = 168             # how long a sign-in lasts
+
+[alerts]
+ntfy_topic = ""                 # optional phone alerts: install the ntfy app, subscribe to a long random topic name, put it here
+heartbeat_url = ""              # optional: a ping URL from a monitor such as healthchecks.io. It alerts you when the bot stops.

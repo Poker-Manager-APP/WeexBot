@@ -1,0 +1,437 @@
+"""Puts the pieces together and keeps them running: settings folder, key vault, exchange, bot, market feed and the
+control app's server. The server stays up the whole time, so the app can show why the bot is not running (no
+internet, a wrong key) and let you fix it from the same screen.
+
+Files in the settings folder
+    config.toml       how the bot starts the first time (created from the example on first run)
+    vault.bin         app password and API keys (encrypted by Windows on Windows)
+    local.json        choices made in the app that are not trading rules (mode, exchange, alerts, fees, access)
+    state_weex_<mode>.json everything the bot remembers for that mode
+    state_weex_<mode>.json   the same for WEEX: each exchange keeps its own books
+    bot.log           what would otherwise be printed (only when started as a program without a console)
+"""
+import json
+import os
+import re
+import shutil
+import threading
+import time
+import urllib.request
+
+from . import ai, core, dashboard, market
+from . import vault as vaultmod
+from .exchange import WeexExchange, PaperExchange, LiveFeed, EXCHANGES
+from . import update, __version__
+
+MODES = ("paper", "dry_run", "live")
+
+
+def notifier(topic, exchange="WEEX"):
+    if not topic:
+        return None
+
+    def send(kind, msg):
+        req = urllib.request.Request(f"https://ntfy.sh/{topic}", data=msg.encode(), headers={"Title": f"Trading bot ({exchange}): {kind}"})
+        urllib.request.urlopen(req, timeout=10).read()
+    return send
+
+
+class App:
+    def __init__(self, home, example_config, env=None, sealer=None, make_paper_feed=LiveFeed, start_market=market.start,
+                 make_weex=WeexExchange):
+        self.home = home
+        os.makedirs(home, exist_ok=True)
+        self.config_path = os.path.join(home, "config.toml")
+        if not os.path.exists(self.config_path):
+            shutil.copyfile(example_config, self.config_path)
+        self.vault = vaultmod.Vault(os.path.join(home, "vault.bin"), sealer=sealer, env=env)
+        self._paper_feed, self._weex, self._start_market = make_paper_feed, make_weex, start_market
+        self.bot, self.feed, self.cfg, self.server = None, None, None, None
+        self.note, self.mode, self.fail = "starting", "paper", None
+        self.restart, self.quit = threading.Event(), threading.Event()
+        self._wipe = False
+
+    # ---- settings kept outside the trading rules
+    def _local(self):
+        p = os.path.join(self.home, "local.json")
+        if os.path.exists(p):
+            with open(p) as f:
+                return json.load(f)
+        return {}
+
+    def _write_local(self, d):
+        tmp = os.path.join(self.home, "local.json.tmp")
+        with open(tmp, "w") as f:
+            json.dump(d, f)
+        os.replace(tmp, os.path.join(self.home, "local.json"))
+
+    def load_cfg(self):
+        cfg = core.load_config(self.config_path)
+        loc = self._local()
+        for sec in ("alerts", "fees", "dashboard"):               # choices made in the app win over config.toml
+            cfg[sec].update(loc.get(sec) or {})
+        cfg["poll_seconds"] = loc.get("poll_seconds", cfg["poll_seconds"])
+        core.validate(cfg)
+        cfg["mode"] = loc.get("mode", cfg["mode"])
+        if cfg["mode"] not in MODES:
+            raise ValueError("mode must be paper, dry_run or live")
+        cfg["dashboard"]["password"] = "set" if self.vault.has_password() else ""     # the bot only needs to know that control is on
+        return cfg
+
+    # ---- which exchange
+    def exchange(self):
+        return "weex"                                              # the only exchange (Toobit was removed in v2.22)
+
+    def exchange_info(self):
+        cur = self.exchange()
+        return {"exchange": cur, "exchanges": [{"id": k, "name": v["name"], "keys": list(v["keys"]), "can_bank": v["can_bank"], "current": k == cur,
+                                                "fees": dict(v["fees"])} for k, v in EXCHANGES.items()]}
+
+    def _missing_keys(self, exid=None):
+        prof = EXCHANGES[exid or self.exchange()]
+        need = "API key, secret and passphrase" if len(prof["keys"]) == 3 else "API key and secret"
+        return None if all(self.vault.key(k) for k in prof["keys"]) else f"add the {prof['name']} {need} first"
+
+    def set_exchange(self, name):
+        """Only in practice mode, so a live account is never left unwatched by a switch. The bot restarts on the new
+        exchange in practice mode, with that exchange's fee rates."""
+        if name not in EXCHANGES:
+            raise ValueError("the bot runs on WEEX only")
+        if name == self.exchange():
+            raise ValueError(f"the bot is already on {EXCHANGES[name]['name']}")
+        d = self._local()
+        if d.get("mode", self.mode) != "paper" or self.mode != "paper":
+            raise ValueError("switch to Demo mode first: the exchange can only be changed there")
+        prof = EXCHANGES[name]
+        d["exchange"] = name
+        d["fees"] = {**(d.get("fees") or {}), **prof["fees"]}
+        self._write_local(d)
+        self.restart.set()
+        f = prof["fees"]
+        return (f"exchange set to {prof['name']}; the bot is restarting in Demo mode on {prof['name']} prices. "
+                f"Fees are set to {100 * f['taker']:g}% taker and {100 * f['maker']:g}% maker; change them under Fees if your rates differ")
+
+    def _state_path(self, mode, exid=None):
+        exid = exid or self.exchange()
+        return os.path.join(self.home, f"state_{exid}_{mode}.json")
+
+    def set_mode(self, mode):
+        if mode not in MODES:
+            raise ValueError("mode must be paper, dry_run or live")
+        if mode != "paper" and self._missing_keys():
+            raise ValueError(self._missing_keys())
+        d = self._local()
+        d["mode"] = mode
+        self._write_local(d)
+        self.restart.set()
+        return f"mode set to {mode}; the bot is restarting in that mode"
+
+    # ---- program settings set in the app (alerts, fees, check interval, access)
+    def app_settings(self):
+        cfg = self.load_cfg()
+        return {**self.exchange_info(), "alerts": dict(cfg["alerts"]), "fees": dict(cfg["fees"]), "poll_seconds": cfg["poll_seconds"],
+                "home_network": cfg["dashboard"]["host"] != "127.0.0.1", "session_hours": cfg["dashboard"]["session_hours"], "port": cfg["dashboard"]["port"],
+                "folder": self.home, "version": __version__, "update_repo": self._repo(), "can_update": update.frozen()}
+
+    version = __version__
+
+    def _repo(self):
+        return str(self._local().get("update_repo") or update.DEFAULT_REPO)
+
+    def update_check(self):
+        return {**update.check(self._repo()), "repo": self._repo(), "can_update": update.frozen()}
+
+    def update_install(self):
+        """Downloads and checks the newer WeexBot.exe, then closes the program; the swap script starts the new one."""
+        v = update.install(self._repo(), self.home)
+        try:
+            if self.bot:
+                self.bot.log("control", f"updating to v{v}: the program restarts in about half a minute. Orders on the exchange stay where they are", alert=True)
+        except Exception:
+            pass
+        update.close_soon(self)
+        return f"v{v} downloaded and checked. The bot restarts with it in about half a minute: reload this page then"
+
+    def set_app_settings(self, ch):
+        """ch may hold: ntfy_topic, heartbeat_url, fees {..}, poll_seconds, home_network, session_hours. Returns what was done."""
+        d, done, restart_bot, restart_web = self._local(), [], False, False
+        if "ntfy_topic" in ch or "heartbeat_url" in ch:
+            al = dict(d.get("alerts") or {})
+            if "ntfy_topic" in ch:
+                t = str(ch["ntfy_topic"]).strip()
+                if t and not re.fullmatch(r"[A-Za-z0-9_-]{12,64}", t):
+                    raise ValueError("the alert name must be 12 to 64 letters, digits, - or _ (it works like a password: anyone who knows it can read your alerts)")
+                al["ntfy_topic"] = t
+                done.append("phone alerts " + ("on" if t else "off"))
+            if "heartbeat_url" in ch:
+                u = str(ch["heartbeat_url"]).strip()
+                if u and not (u.startswith("https://") and len(u) <= 300 and " " not in u):
+                    raise ValueError("the monitor address must start with https://")
+                al["heartbeat_url"] = u
+                done.append("outside monitor " + ("on" if u else "off"))
+            d["alerts"] = al
+        if "fees" in ch:
+            try:
+                fees = {k: float(v) for k, v in (ch["fees"] or {}).items() if k in core.DEFAULTS["fees"]}
+            except (TypeError, ValueError):
+                raise ValueError("fees must be numbers")
+            if not all(0 <= v < 0.01 for v in fees.values()):
+                raise ValueError("each fee must be between 0% and 1%")
+            d["fees"] = {**(d.get("fees") or {}), **fees}
+            done.append("fees updated")
+            restart_bot = True
+        if "poll_seconds" in ch:
+            try:
+                n = int(ch["poll_seconds"])
+            except (TypeError, ValueError):
+                raise ValueError("the refresh interval must be a whole number of seconds")
+            if not 5 <= n <= 600:
+                raise ValueError("the refresh interval must be between 5 and 600 seconds")
+            d["poll_seconds"] = n
+            done.append(f"checks every {n} s")
+            restart_bot = True
+        if "update_repo" in ch:
+            r = str(ch["update_repo"]).strip().strip("/")
+            r = re.sub(r"^https?://github\.com/", "", r)
+            if r and not update.valid_repo(r):
+                raise ValueError("the update source must be a GitHub repository written as owner/name")
+            d["update_repo"] = r
+            done.append("update source " + (r or "cleared"))
+        if "home_network" in ch or "session_hours" in ch or "port" in ch:
+            db = dict(d.get("dashboard") or {})
+            if "port" in ch:
+                try:
+                    port = int(ch["port"])
+                except (TypeError, ValueError):
+                    raise ValueError("the port must be a whole number")
+                if not 1024 <= port <= 65535:
+                    raise ValueError("the port must be between 1024 and 65535")
+                if port != self.load_cfg()["dashboard"]["port"]:
+                    db["port"] = port
+                    done.append(f"the app moves to port {port}: open http://localhost:{port}/ from now on")
+            if "home_network" in ch:
+                db["host"] = "0.0.0.0" if ch["home_network"] else "127.0.0.1"
+                done.append("home network access " + ("on" if ch["home_network"] else "off"))
+            if "session_hours" in ch:
+                try:
+                    h = float(ch["session_hours"])
+                except (TypeError, ValueError):
+                    raise ValueError("session length must be a number of hours")
+                if not 1 <= h <= 720:
+                    raise ValueError("session length must be between 1 and 720 hours")
+                db["session_hours"] = h
+                done.append(f"a sign-in lasts {h:g} h")
+            d["dashboard"] = db
+            restart_web = True
+        if not done:
+            raise ValueError("nothing to change")
+        self._write_local(d)
+        cfg = self.load_cfg()
+        if self.cfg is not None:
+            self.cfg["alerts"] = cfg["alerts"]                      # alerts take effect at once
+        if self.bot:
+            self.bot.notify = notifier(cfg["alerts"]["ntfy_topic"], EXCHANGES[self.exchange()]["name"])
+        if restart_bot:
+            self.restart.set()
+        if restart_web and self.server:
+            threading.Thread(target=self._reserve, daemon=True).start()
+        return "; ".join(done)
+
+    def _reserve(self):
+        time.sleep(0.6)                                             # let the answer to this request go out first
+        old = self.server
+        old.shutdown()
+        old.server_close()
+        self.serve()
+
+    def reset_mode(self):
+        """Throws away this mode's strategies, rules and history and starts it again from the built-in defaults."""
+        self._wipe = True
+        self.restart.set()
+        return f"{self.mode} is being reset to the built-in defaults"
+
+    def test_alert(self):
+        topic = self.load_cfg()["alerts"]["ntfy_topic"]
+        if not topic:
+            raise ValueError("phone alerts are off: set them up first")
+        notifier(topic, EXCHANGES[self.exchange()]["name"])("test", "Test alert from your trading bot. If you can read this on your phone, alerts work.")
+        return "test alert sent"
+
+    # ---- keys
+    def apply_key(self, kid):
+        """Puts a saved (or removed) key to use without a full restart where that is possible."""
+        if kid == "coinalyze":
+            if self.feed:
+                self.feed.stop.set()
+            self.feed = self._start_market(self.vault.key("coinalyze"))
+            if self.bot:
+                self.bot.market = self.feed
+            return "market feed " + ("started" if self.feed else "switched off")
+        if kid == "anthropic":
+            k = self.vault.key("anthropic")
+            if self.bot:
+                self.bot.ask = ai.make_ask(k) if k else None
+            return "AI decisions " + ("can run" if k else "are off (no key)")
+        prof = EXCHANGES[self.exchange()]
+        if kid not in prof["keys"]:
+            return "it is used when the exchange is switched to " + next((v["name"] for v in EXCHANGES.values() if kid in v["keys"]), "it")
+        if self.mode != "paper":
+            self.restart.set()
+            return f"the bot is restarting with the new {prof['name']} key"
+        return "it is used once the mode is Read-only or LIVE"
+
+    # ---- building one running bot
+    def build(self):
+        cfg = self.load_cfg()
+        mode, fees = cfg["mode"], cfg["fees"]
+        exid = self.exchange()
+        prof = EXCHANGES[exid]
+        state_path = self._state_path(mode, exid)
+        saved = {}
+        if os.path.exists(state_path):
+            with open(state_path) as f:
+                saved = json.load(f)
+        if mode == "paper":
+            feed = self._paper_feed(exchange=exid)
+            start = ((saved.get("settings") or {}).get("account") or {}).get("base_stake_usdt", cfg["account"]["base_stake_usdt"])
+            ex = PaperExchange(feed, start_usdt=start, state=saved.get("paper"),
+                               fee=fees["taker"], slip=fees["slippage"], maker=fees["maker"], name=prof["name"], can_bank=prof["can_bank"])
+        else:
+            creds = [self.vault.key(k) for k in prof["keys"]]
+            if not all(creds):
+                raise RuntimeError(f"the {prof['name']} API key{', secret and passphrase' if len(creds) == 3 else ' and secret'} are missing. "
+                                   f"Add them under Settings > API keys, or switch the mode to Demo")
+            ex = self._weex(*creds, read_only=(mode == "dry_run"), wallet_includes_upnl=cfg["account"]["wallet_includes_upnl"])
+            ex.load()
+        k = self.vault.key("anthropic")
+        if self.feed is None:
+            self.feed = self._start_market(self.vault.key("coinalyze"))
+        bot = core.Bot(cfg, ex, state_path, notify=notifier(cfg["alerts"]["ntfy_topic"], prof["name"]), ask=ai.make_ask(k) if k else None,
+                       ai_async=True, market=self.feed)
+        if mode != "paper" and prof["can_bank"]:
+            b = bot.S["bank"]
+            info = ex.network_info(b["coin"], b["network"])
+            if b["destination"] == "external" and not (info and info["withdraw"]):
+                nets = ", ".join((info or {}).get("all") or []) or "none"
+                bot.log("bank", f"{b['coin']} cannot be withdrawn on '{b['network']}' right now ({prof['name']} lists: {nets}). Profit will wait "
+                                f"in the spot wallet and the transfer will keep retrying until the destination is fixed in Settings.", alert=True)
+        bot.control = True            # the server hands status only to a signed-in session, so the full rules always travel
+        if hasattr(ex, "wallet_includes_upnl"):
+            ex.wallet_includes_upnl = bool(bot.S["account"].get("wallet_includes_upnl", False))
+        self.cfg, self.mode, self.bot = cfg, mode, bot
+        return bot
+
+    # ---- what the control app asks for
+    def status(self):
+        bot = self.bot
+        if bot and bot.status:
+            fail = self.fail
+            return {**bot.status, "fail": fail} if fail else bot.status
+        return {"starting": True, "note": self.note, "mode": self.mode, "control": self.vault.has_password(), "time": time.time(),
+                "exchange": EXCHANGES[self.exchange()]["name"]}
+
+    def _why(self, e):
+        """An exchange or network error in words for the app's screen."""
+        why = str(e).replace("settings problems:\n  - ", "").replace("\n  - ", "; ")[:400]
+        name = EXCHANGES[self.exchange()]["name"]
+        if type(e).__name__ in ("NetworkError", "ExchangeNotAvailable", "RequestTimeout", "DDoSProtection", "ConnectionError", "URLError", "gaierror", "TimeoutError"):
+            why = f"{name} cannot be reached (no internet connection, or {name} is not answering). Detail: " + why[:160]
+        elif type(e).__name__ in ("PermissionDenied", "AuthenticationError"):
+            why = (f"{name} refused the API key. Check the key, secret and passphrase under Settings > API keys, that the key "
+                   f"has the Futures permission, and that the address on its allow-list is this computer's current public IPv4 address. Detail: " + why[:200])
+        return why
+
+    def report(self):
+        """The fuller, read-only picture used to review the bot (see Bot.report). Falls back to the plain status."""
+        bot = self.bot
+        for _ in range(3):                                        # the bot's own thread may be writing: try again rather than fail
+            try:
+                if bot and bot.status:
+                    return {**bot.report(), "version": __version__, "note": self.note, "fail": self.fail}
+                break
+            except RuntimeError:
+                time.sleep(0.05)
+        return self.status()
+
+    def submit(self, name, args, wait=10.0):
+        bot = self.bot
+        if not bot:
+            return {"ok": False, "msg": "the bot is not running yet: " + self.note}
+        return bot.submit(name, args, wait)
+
+    # ---- the main loop
+    def serve(self):
+        try:
+            d = self.load_cfg()["dashboard"]
+        except Exception:
+            d = dict(core.DEFAULTS["dashboard"])                      # a broken config.toml must not hide the app that explains it
+        self.server = dashboard.serve(self, d["host"], d["port"], d.get("session_hours", 168))
+        return d
+
+    def run(self):
+        while not self.quit.is_set():
+            self.restart.clear()
+            try:
+                bot = self.build()
+            except Exception as e:
+                self.bot, self.note, self.fail = None, "cannot start: " + self._why(e), None
+                print(time.strftime("%H:%M:%S"), self.note)
+                self._wait(30)
+                continue
+            self.note, self.fail = "running", None
+            next_step, failures = 0.0, 0
+            while not (self.quit.is_set() or self.restart.is_set()):
+                try:
+                    bot.drain()                                       # commands from the control app run here, between steps
+                    if time.time() >= next_step:
+                        next_step = time.time() + self.cfg["poll_seconds"]
+                        bot.step()
+                        if getattr(bot, "yielded", False):            # the check stopped early to let a command run: finish it right after
+                            next_step = time.time() + 1
+                        failures = 0
+                        if self.fail or self.note != "running":
+                            self.note, self.fail = "running", None
+                        hb = self.cfg["alerts"]["heartbeat_url"]
+                        if hb:
+                            try:
+                                urllib.request.urlopen(hb, timeout=10).read()
+                            except Exception:
+                                pass
+                except Exception as e:                                # network blips and exchange errors must not stop the guard
+                    failures += 1
+                    print(time.strftime("%H:%M:%S"), "error:", repr(e)[:300])
+                    if failures >= 2:                                 # shown in the app, not only in bot.log: on the start screen until the
+                        why = self._why(e) or type(e).__name__        # first check has worked, as a notice above the tabs after that
+                        self.note = f"its checks are failing ({failures} in a row): {why}"
+                        self.fail = {"n": failures, "msg": why, "t": time.time()}
+                    if failures == 5 and bot.notify:
+                        try:
+                            bot.notify("error", f"The bot has failed {failures} checks in a row: {repr(e)[:200]}. The goal and floor are not being watched until this clears.")
+                        except Exception:
+                            pass
+                time.sleep(0.5)
+            try:
+                bot.save()
+            except Exception:
+                pass
+            self.bot, self.note, self.fail = None, "restarting", None
+            if self._wipe:
+                self._wipe = False
+                try:
+                    os.remove(self._state_path(self.mode))
+                except OSError:
+                    pass
+        if self.feed:
+            self.feed.stop.set()
+        if self.server:
+            self.server.shutdown()
+
+    def _wait(self, seconds):
+        end = time.time() + seconds
+        while time.time() < end and not (self.quit.is_set() or self.restart.is_set()):
+            time.sleep(0.5)
+
+    def once(self):
+        """One pass, for a quick check from a terminal. Starts no server."""
+        bot = self.build()
+        return bot.step()

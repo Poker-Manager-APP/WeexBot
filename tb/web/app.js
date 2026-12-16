@@ -1,0 +1,1186 @@
+"use strict";
+const $ = id => document.getElementById(id);
+const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const n = (x, d = 2) => x == null ? "-" : Number(x).toLocaleString(undefined, {minimumFractionDigits: d, maximumFractionDigits: d});
+const px = x => x == null ? "-" : Number(x).toLocaleString(undefined, {maximumSignificantDigits: 6});
+const pct = (x, d = 1) => x == null ? "-" : (x >= 0 ? "+" : "") + (100 * x).toFixed(d) + "%";
+const tm = t => new Date(t * 1000).toLocaleString(undefined, {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"});
+const key = new URLSearchParams(location.search).get("key") || "";
+const MODES = {paper: "Demo", dry_run: "Read-only", live: "LIVE"};
+const sym = s => String(s || "").split(":")[0].replace("/", "");            // BTC/USDT:USDT -> BTCUSDT, the way exchanges write a pair
+const SIZE_FIELDS = ["size_mode", "leverage", "exchange_leverage", "risk_pct", "room_mult", "outage_stop_pct"];
+const FILTER_FIELDS = ["long_only", "min_volume_ratio", "min_buy_pct", "flow_window"];
+// Settings in plain words. Profit levels are typed as a % gain on the starting balance (kept by the bot as a multiple of it);
+// `calc` adds the figure in USDT under the field while you type.
+const baseOf = v => isFinite(v.base_stake_usdt) && v.base_stake_usdt > 0 ? v.base_stake_usdt : (S && S.base) || 0;
+const usdt0 = x => isFinite(x) ? n(x, x >= 1000 ? 0 : 2) + " USDT" : "";
+const RULES = {
+  base_stake_usdt: {label: "Starting balance (USDT)", type: "num", hint: "The money you trade with. The profit levels below are counted from it."},
+  goal_multiple: {label: "Account TP: take profit when the account is up", type: "gain",
+                  hint: "At this profit the bot closes every position and takes the profit out, then starts again from the starting balance.",
+                  calc: v => isFinite(v.goal_multiple) ? "That is at " + usdt0(baseOf(v) * v.goal_multiple) + "." : ""},
+  floor_on: {label: "Account trailing stop", type: "bool", hint: "protects gains: closes every position if the account falls back from its highest point"},
+  floor_arm_multiple: {label: "Start protecting when the account is up", type: "gain",
+                       hint: "The trailing stop does nothing until the account has reached this profit.",
+                       calc: v => isFinite(v.floor_arm_multiple) ? "That is at " + usdt0(baseOf(v) * v.floor_arm_multiple) + "." : ""},
+  floor_trail_pct: {label: "Then close everything after a fall of", type: "pct",
+                    hint: "Measured from the account's highest point. Exchanges call this the callback rate.",
+                    calc: v => isFinite(v.floor_trail_pct) && isFinite(v.floor_arm_multiple)
+                      ? `Example: highest point ${usdt0(baseOf(v) * v.floor_arm_multiple)}, closes at ${usdt0(baseOf(v) * v.floor_arm_multiple * (1 - v.floor_trail_pct))}.` : ""},
+  floor_cooldown_hours: {label: "After it closes everything, wait", type: "num", unit: "hours", hint: "No new positions open for this long."},
+  max_account_leverage: {label: "Max size of all positions together", type: "num", unit: "x account",
+                         hint: "All open positions added up, as a multiple of your account's equity. 2 = up to twice your account.",
+                         calc: v => S && isFinite(v.max_account_leverage) ? "Right now: up to " + usdt0(S.equity * v.max_account_leverage) + "." : ""},
+  max_position_leverage: {label: "Max size of one pair's position", type: "num", unit: "x account",
+                          hint: "The most a single pair may hold, as a multiple of your account's equity.",
+                          calc: v => S && isFinite(v.max_position_leverage) ? "Right now: up to " + usdt0(S.equity * v.max_position_leverage) + "." : ""},
+  foreign_positions: {label: "If a manual position is over these limits", type: "choice", hint: "", choices: ["cap", "alert", "ignore"]},
+  lock_hours: {label: "Wait before a riskier change applies", type: "num", unit: "hours",
+               hint: "0 = right away. With a number here, changes that raise risk (higher limits, a wider or switched-off trailing stop) wait this long. Safer changes always apply at once."},
+  destination: {label: "Send profit to", type: "choice", hint: "", choices: ["spot", "external"]},
+  coin: {label: "Coin", type: "text", hint: "The coin the profit is sent as, for example USDC."},
+  network: {label: "Network", type: "text", hint: "As the exchange names it, for example SOL."},
+  address: {label: "Withdrawal address", type: "text", hint: "Your own wallet address. It must also be saved in the exchange's withdrawal address book."},
+  min_withdraw: {label: "Smallest withdrawal", type: "num", hint: "Smaller amounts wait in the spot wallet."},
+  min_bank_usdt: {label: "Smallest profit to take out (USDT)", type: "num", hint: "Less than this above the starting balance stays in the account."},
+  wallet_includes_upnl: {label: "Wallet balance already includes unrealized PNL", type: "bool", hint: "leave off. Turn on only if the equity shown here differs from the exchange's own app by exactly your unrealized PNL"},
+};
+// what each choice means, shown in the list instead of the stored word
+const CHOICE_LABELS = {
+  foreign_positions: {cap: "Reduce it to the limit", alert: "Only alert me", ignore: "Leave it alone"},
+  destination: {spot: "The exchange's spot wallet", external: "My own wallet (withdraw)"},
+  size_mode: {fixed: "I set the size and leverage", auto: "The bot picks the leverage for each trade"},
+};
+const gainTxt = m => (m >= 1 ? "+" : "") + +((m - 1) * 100).toFixed(4) + "%";
+function setVal(k, v) {                              // a setting's value the way the form shows it
+  const f = RULES[k] || {};
+  if (typeof v === "boolean") return v ? "On" : "Off";
+  if (f.type === "gain") return gainTxt(v);
+  if (f.type === "pct") return +(100 * v).toFixed(4) + "%";
+  if (f.type === "choice") return (CHOICE_LABELS[k] || {})[v] || v;
+  return v + (f.unit ? " " + f.unit : "");
+}
+const PROGRAM = {
+  taker: {label: "Taker fee", type: "pct", hint: "What the exchange charges you on a market order. Used for Demo mode and for the bot's profit figures."},
+  maker: {label: "Maker fee", type: "pct", hint: "What it charges on a limit order that waits in the order book."},
+  slippage: {label: "Slippage", type: "pct", hint: "The small price difference a market order usually loses. Used for the bot's profit figures only."},
+  funding_per_day: {label: "Funding rate per day", type: "pct", hint: "Used in the strategy statistics only."},
+  poll_seconds: {label: "Check the market every", type: "num", unit: "seconds", hint: "How often the bot looks at prices, positions and orders. 5 to 600."},
+  session_hours: {label: "Stay signed in for", type: "num", unit: "hours", hint: "After this the app asks for the password again."},
+  heartbeat_url: {label: "Outside monitor address (optional)", type: "text", hint: "A ping address from a service such as healthchecks.io. It alerts you if the bot itself stops."},
+  ntfy_topic: {label: "Alert name", type: "text", hint: "12 or more letters and digits. It works like a password: anyone who knows it can read your alerts."},
+  home_network: {label: "Also allow devices on my home network", type: "bool", hint: "plain http: fine at home. Keys and mode stay locked from there"},
+  port: {label: "Port", type: "num", hint: "The number in the app's address. Leave 8787 unless another program uses it."},
+};
+let UPD = null, S = null, META = null, KEYS = null, APPSET = null, tab = "overview", loginShown = false, okFn = null, toastTimer = 0, busy = false;
+const curEx = () => KEYS && KEYS.exchanges ? KEYS.exchanges.find(e => e.current) : null;
+const EXN = () => (S && S.exchange) || (curEx() || {}).name || "the exchange";
+function showEx() { const e = $("exch"), name = (S && S.exchange) || (curEx() || {}).name; e.hidden = !name; e.textContent = name || ""; }
+
+// ---------------------------------------------------------------- talking to the bot
+async function post(path, body) {
+  try {
+    const r = await fetch(path, {method: "POST", headers: {"Content-Type": "application/json", "X-TB": "1"},
+                                 body: JSON.stringify(body || {}), cache: "no-store", credentials: "same-origin"});
+    let j = {};
+    try { j = await r.json(); } catch (e) { /* empty body */ }
+    return {status: r.status, body: j};
+  } catch (e) {
+    return {status: 0, body: {error: "no connection to the bot"}};
+  }
+}
+
+async function cmd(name, args, password, fail) {
+  if (busy) { toast("Still sending the last change. Try again in a moment."); return false; }
+  busy = true;
+  closeSheet();                                   // the window closes at once; the answer arrives as a message
+  toast("Sending...", false, true);
+  let r;
+  try { r = await post("api/cmd", {name, args: args || {}, password}); } finally { busy = false; }
+  if (r.status === 403 && r.body.need_password) {
+    $("toast").hidden = true;
+    passwordSheet(r.body.error, pw => cmd(name, args, pw, fail));
+    return false;
+  }
+  if (r.status === 401) { showLogin(r.body); return false; }
+  const ok = r.status === 200 && r.body.ok;
+  toast(ok ? (r.body.msg || "Done.") : (fail || "Not saved: ") + (r.body.msg || r.body.error || "no answer from the bot"), !ok);
+  await tick();
+  return ok;
+}
+
+async function call(path, body) {
+  if (busy) { toast("Still sending the last change. Try again in a moment."); return false; }
+  busy = true;
+  closeSheet();
+  toast("Sending...", false, true);
+  let r;
+  try { r = await post(path, body); } finally { busy = false; }
+  if (r.status === 401) { showLogin(r.body); return false; }
+  const ok = r.status === 200 && r.body.ok;
+  toast(ok ? (r.body.msg || "Done.") : "Not saved: " + (r.body.msg || r.body.error || "no answer from the bot"), !ok);
+  await tick();
+  return ok;
+}
+
+async function tick() {
+  let r;
+  try {
+    r = await fetch("api/status" + (key ? "?key=" + encodeURIComponent(key) : ""), {cache: "no-store", credentials: "same-origin"});
+  } catch (e) { return age("no connection", true); }
+  if (r.status === 401) { return showLogin(await r.json().catch(() => ({}))); }
+  if (!r.ok) return age("no connection", true);
+  S = await r.json();
+  loginShown = false;
+  if (!META) {
+    const m = await fetch("api/meta", {cache: "no-store", credentials: "same-origin"}).catch(() => null);
+    if (m && m.ok) META = await m.json();
+  }
+  if (S.starting || tab === "rules" || !KEYS) {
+    const k = await fetch("api/keys", {cache: "no-store", credentials: "same-origin"}).catch(() => null);
+    if (k && k.ok) KEYS = await k.json();
+    const a = await fetch("api/app", {cache: "no-store", credentials: "same-origin"}).catch(() => null);
+    if (a && a.ok) APPSET = await a.json();
+  }
+  if (S.starting) return renderStarting();
+  render();
+  maybePlan();
+}
+
+function age(text, bad) { $("age").textContent = text; $("age").className = "tag" + (bad ? " stale" : ""); }
+
+function toast(msg, err, stay) {
+  const t = $("toast");
+  t.textContent = msg + (err ? "  (tap to close)" : ""); t.className = err ? "err" : ""; t.hidden = false;
+  t.onclick = () => { t.hidden = true; };
+  clearTimeout(toastTimer);
+  if (!err && !stay) toastTimer = setTimeout(() => { t.hidden = true; }, 4000);      // an error stays until it is tapped
+  else if (stay) toastTimer = setTimeout(() => { t.hidden = true; }, 25000);
+}
+
+// ---------------------------------------------------------------- sign-in
+function showLogin(j) {
+  $("tabs").hidden = true; age(j.needs_setup ? "first run" : "signed out"); $("mode").textContent = ""; $("exch").hidden = true;
+  if (loginShown) return;
+  loginShown = true;
+  if (j.needs_setup && !j.local) {
+    $("main").innerHTML = `<div class="card"><h2>First run</h2><div class="empty">The app has no password yet. Create it on the computer that runs the bot:
+      open http://localhost:8787 there. After that you can sign in from here.</div></div>`;
+    return;
+  }
+  if (j.needs_setup) {
+    $("main").innerHTML = `<div class="card"><h2>Welcome. Create your app password</h2>
+      <p class="sub">It protects everything this app can do: orders, transfers, API keys. At least 10 characters. If you ever forget it, right-click the bot's icon
+      by the clock on this computer and choose "Forgot the app password".</p>
+      <label class="f">Password<input type="password" id="np1" autocomplete="new-password"></label>
+      <label class="f">Password again<input type="password" id="np2" autocomplete="new-password"></label>
+      <div class="acts"><button class="pri" data-act="setup">Create password</button></div><p class="sub" id="loginmsg"></p></div>`;
+    $("np1").focus();
+    return;
+  }
+  $("main").innerHTML = `<div class="card"><h2>Sign in</h2>
+    <label class="f">Password<input type="password" id="pw" autocomplete="current-password"></label>
+    <div class="acts"><button class="pri" data-act="login">Sign in</button></div>
+    <p class="sub" id="loginmsg">${j.locked ? "Too many wrong passwords. Sign-in is locked for " + (Math.floor(j.locked / 60) + 1) + " min." : ""}</p></div>`;
+  $("pw").focus();
+}
+
+async function setup() {
+  if ($("np1").value !== $("np2").value) { $("loginmsg").textContent = "The two passwords are not the same."; return; }
+  const r = await post("api/setup", {password: $("np1").value});
+  if (r.status === 200) { loginShown = false; $("main").innerHTML = ""; return tick(); }
+  $("loginmsg").textContent = r.body.error || "could not create the password";
+}
+
+async function login() {
+  const r = await post("api/login", {password: $("pw").value});
+  if (r.status === 200) { loginShown = false; $("main").innerHTML = ""; return tick(); }
+  $("loginmsg").textContent = r.body.error || "sign-in failed";
+  $("pw").value = "";
+}
+
+// ---------------------------------------------------------------- sheets (dialogs and forms)
+function openSheet(html, onOk) {
+  $("sheetbox").innerHTML = html; $("sheet").hidden = false; $("sheetbox").scrollTop = 0; okFn = onOk || null;
+  const f = $("sheetbox").querySelector("input,select");
+  if (f) f.focus();
+}
+function closeSheet() { $("sheet").hidden = true; $("sheetbox").innerHTML = ""; okFn = null; }
+const acts = (ok, danger) => `<div class="acts"><button data-act="cancel">Cancel</button><button class="${danger ? "danger" : "pri"}" data-act="ok">${esc(ok)}</button></div>`;
+
+function confirmSheet(title, text, ok, fn, danger) {
+  openSheet(`<h3>${esc(title)}</h3><p>${esc(text)}</p>${acts(ok, danger)}`, fn);
+}
+function passwordSheet(why, fn) {
+  openSheet(`<h3>Password</h3><p>${esc(why)}</p><label class="f">Password<input type="password" id="pw2" autocomplete="current-password"></label>${acts("Confirm")}`,
+            () => fn($("pw2").value));
+}
+
+function field(k, v, f) {
+  if (k[0] === "#") return `<h4 class="grp">${esc(k.slice(1))}</h4>`;
+  if (!f) return "";
+  return `<div data-f="${k}">${fieldInner(k, v, f)}</div>`;
+}
+
+function fieldInner(k, v, f) {
+  const at = `id="f_${k}" data-k="${k}"`;
+  if (f.type === "bool") {
+    return `<label class="c"><input type="checkbox" ${at} data-t="bool"${v ? " checked" : ""}><span>${esc(f.label)}${f.hint ? ` <span class="sub">(${esc(f.hint)})</span>` : ""}</span></label>`;
+  }
+  let input;
+  if (f.type === "choice") {
+    const lab = f.labels || CHOICE_LABELS[k] || {};
+    input = `<select ${at} data-t="text">${f.choices.map(c => `<option value="${esc(c)}"${c === v ? " selected" : ""}>${esc(lab[c] || c)}</option>`).join("")}</select>`;
+  } else if (f.type === "gain") {                     // a multiple of the starting balance, typed as the % gain it stands for
+    input = `<div class="unit"><input type="number" inputmode="decimal" step="any" ${at} data-t="gain" data-l="${esc(f.label)}" value="${+((v - 1) * 100).toFixed(6)}"><i>%</i></div>`;
+  } else if (f.type === "pct") {
+    input = `<div class="unit"><input type="number" inputmode="decimal" step="any" ${at} data-t="pct" data-l="${esc(f.label)}" value="${+(v * 100).toFixed(6)}"><i>%</i></div>`;
+  } else if (f.type === "text") {
+    input = `<input type="text" ${at} data-t="text" value="${esc(v)}" autocapitalize="off" autocomplete="off" spellcheck="false">`;
+  } else {
+    input = `<input type="number" inputmode="decimal" step="any" ${at} data-t="num" data-l="${esc(f.label)}" value="${esc(v)}">`;
+    if (f.unit) input = `<div class="unit">${input}<i>${esc(f.unit)}</i></div>`;
+  }
+  const hint = f.hint || "", dot = f.calc && hint && !/[.!?]$/.test(hint) ? "." : "";
+  return `<label class="f">${esc(f.label)}${input}${hint || f.calc ? `<span class="h">${esc(hint + dot)}${f.calc ? ` <b data-calc="${k}"></b>` : ""}</span>` : ""}</label>`;
+}
+
+function readForm() {
+  const out = {};
+  for (const el of $("sheetbox").querySelectorAll("[data-k]")) {
+    const t = el.dataset.t;
+    if (t === "bool") out[el.dataset.k] = el.checked;
+    else if (t === "text") out[el.dataset.k] = el.value.trim();
+    else {
+      const x = Number(el.value);
+      if (el.value.trim() === "" || !isFinite(x)) throw new Error(el.dataset.l + " needs a number");
+      out[el.dataset.k] = t === "pct" ? x / 100 : t === "gain" ? 1 + x / 100 : x;
+    }
+  }
+  return out;
+}
+
+let FORM_DESCS = null;                               // the descriptions of the form that is open, for the live figures
+
+function syncCalc() {                                // the figure in USDT under a field, redone as you type
+  const box = $("sheetbox"), marks = box.querySelectorAll("[data-calc]");
+  if (!marks.length || !FORM_DESCS) return;
+  const v = {};
+  for (const el of box.querySelectorAll("[data-k]")) {
+    const t = el.dataset.t, x = el.value.trim() === "" ? NaN : Number(el.value);
+    v[el.dataset.k] = t === "bool" ? el.checked : t === "text" ? el.value : t === "pct" ? x / 100 : t === "gain" ? 1 + x / 100 : x;
+  }
+  for (const m of marks) {
+    const f = FORM_DESCS[m.dataset.calc];
+    let text = "";
+    try { text = f && f.calc ? f.calc(v) : ""; } catch (e) { text = ""; }
+    m.textContent = text;
+  }
+}
+
+const FLOOR_FIELDS = ["floor_arm_multiple", "floor_trail_pct", "floor_cooldown_hours"];
+
+function syncForm() {
+  const m = $("f_size_mode"), show = (k, on) => { const el = $("sheetbox").querySelector(`[data-f="${k}"]`); if (el) el.hidden = !on; };
+  const ta = $("f_tp_auto");                         // the slow-day TP shows only while the TP follows volatility
+  if (ta) show("vol_target_min", ta.checked);
+  const rv = $("f_flip_on");                         // the min. profit shows only while reversing is on
+  if (rv) show("flip_min_usdt", rv.checked);
+  const fl = $("f_floor_on");                        // the trailing stop's own settings show only while it is on
+  if (fl) for (const k of FLOOR_FIELDS) {
+    show(k, fl.checked);
+    if (!fl.checked && $("f_" + k)) $("f_" + k).value = $("f_" + k).defaultValue;       // hidden again: back to the saved value
+  }
+  syncCalc();
+  if (!m) return;
+  show("risk_pct", m.value === "auto"); show("room_mult", m.value === "auto");
+  show("leverage", true); show("outage_stop_pct", m.value !== "auto");
+}
+
+function strategyKeys(id) {
+  const k = META.kinds[id], common = k.common || META.common;
+  const size = common.filter(c => SIZE_FIELDS.includes(c)), filt = common.filter(c => FILTER_FIELDS.includes(c));
+  return ["#Strategy", "name", "symbol"].concat(k.fields, ["#Size and leverage"], size, filt.length ? ["#Filters (optional)"] : [], filt);
+}
+
+function descsFor(id, x) {
+  const d = Object.assign({}, META.fields), h = META.kinds[id].hints || {};
+  for (const [k, v] of Object.entries(h)) d[k] = Object.assign({}, d[k], {label: v[0], hint: v[1]});
+  const add = (k, calc) => { if (d[k]) d[k] = Object.assign({}, d[k], {calc}); };
+  if (id === "signal_ladder" || id === "ladder") {                 // what the numbers come to on your account right now
+    add("risk_pct", v => S && isFinite(v.risk_pct) ? `Right now: ${usdt0(S.equity * v.risk_pct)} of margin`
+      + (isFinite(v.exchange_leverage) && v.exchange_leverage >= 1 ? `, a position of up to ${usdt0(S.equity * v.risk_pct * v.exchange_leverage)} at ${v.exchange_leverage}x.` : ".") : "");
+  }
+  const u = x && ((x.fastsig && x.fastsig.unit) || (x.lad && x.lad.unit));     // the pair's usual 15-minute move, as the bot last measured it
+  if (id === "signal_ladder" && u > 0) {
+    const now = k => v => isFinite(v[k]) ? `On ${sym(x.symbol)} right now: about ${(100 * Math.max(0.002, v[k] * u)).toFixed(2)}%.` : "";
+    add("vol_target", now("vol_target")); add("vol_step", now("vol_step")); add("vol_target_min", now("vol_target_min"));
+  }
+  return d;
+}
+
+function presetsHtml(id) {
+  const k = META.kinds[id];
+  if (!k.presets) return "";
+  let h = `<h4 class="grp">Presets</h4><p class="sub">Tap one to fill the form.</p>`;
+  k.presets.forEach((p, i) => { h += `<button class="pick" data-act="preset" data-kind="${esc(id)}" data-i="${i}"><b>${esc(p.label)}</b></button>`; });
+  return h;
+}
+
+function applyPreset(id, i) {
+  const p = META.kinds[id].presets[i];
+  for (const [k, v] of Object.entries(p.fields)) {
+    const el = $("f_" + k);
+    if (el && el.type === "checkbox") el.checked = !!v;
+    else if (el) el.value = el.dataset.t === "pct" ? +(v * 100).toFixed(6) : v;
+  }
+  syncCalc();
+  toast(p.label + " filled in. Review and save.");
+}
+
+function formSheet(title, intro, keys, values, descs, ok, fn) {
+  const body = keys.map(k => field(k, values[k], descs[k])).join("");
+  FORM_DESCS = descs;
+  openSheet(`<h3>${esc(title)}</h3>${intro}${body}${acts(ok)}`, () => {
+    let v;
+    try { v = readForm(); } catch (e) { return toast(e.message, true); }
+    fn(v);
+  });
+  syncForm();
+}
+
+// ---------------------------------------------------------------- panes
+let posView = "positions";
+const pnlc = v => v >= 0 ? "good" : "bad";
+const signed = (v, d = 2) => (v >= 0 ? "+" : "-") + n(Math.abs(v), d);
+const cap1 = t => t[0].toUpperCase() + t.slice(1);
+const cell = (k, v, cls) => `<div${cls ? ` class="${cls}"` : ""}><div class="k">${k}</div><div class="v">${v}</div></div>`;
+const dist = (to, from) => (Math.abs(to / from - 1) * 100).toFixed(2) + "% " + (to >= from ? "above" : "below") + " mark";
+const oAt = x => x.price || x.trigger;
+const levx = p => p.leverage ? (Math.round(p.leverage * 10) / 10) + "x" : "";
+const WHY = {goal: "Account TP", floor: "Trailing stop", manual: "Manual"};
+const guards = () => S && S.floor_on === false ? "The account TP and the position limits" : "The account TP, the trailing stop and the position limits";
+const ordersNote = s => s.orders_at == null ? (s.orders_error ? "Open orders could not be read: " + esc(s.orders_error) : "Loading open orders.") : "";
+
+function splitBoard(ls) {
+  // trades that placed orders are the account's results; signals-only ones never touched the account
+  const line = b => `${b.n} trade${b.n === 1 ? "" : "s"} · ${b.won} won · ${b.liq} liquidated · PNL ${money(b.usdt)}`;
+  if (!ls.real) return `${ls.n} closed · ${ls.won} won`;
+  return (ls.real.n ? line(ls.real) : "No trades with orders yet.") + (ls.book.n ? `<br><span class="sub">Signals only, no orders: ${line(ls.book)}</span>` : "");
+}
+
+function orderRow(x, p) {                        // one open order, listed the way an exchange lists it
+  const closing = x.role === "target" || x.role === "stop" || !!x.reduce;
+  const long = p ? p.side === "long" : closing ? x.side === "sell" : x.side === "buy";
+  const type = x.role === "stop" ? "SL" : x.role === "target" ? (x.price ? "TP · Limit" : "TP") : x.price ? "Limit" : "Trigger";
+  const tag = p && p.managed === "ladder" && x.role === "re-entry" ? " · DCA order" : "";
+  return `<div class="item"><div class="l"><div class="t">${esc(sym(x.symbol || (p && p.symbol)))} <span class="${long !== closing ? "good" : "bad"}">${closing ? "Close" : "Open"} ${long ? "long" : "short"}</span></div>
+      <div class="sub">${type} · ${x.usdt == null ? "Entire position" : n(x.usdt, 0) + " USDT"}${tag}</div></div>
+    <div class="r"><div><b>${px(oAt(x))}</b></div>${p ? `<div class="sub">${dist(oAt(x), p.mark)}</div>` : ""}
+      ${x.can_cancel ? `<button class="small danger ctl" data-act="o-cancel" data-symbol="${esc(x.symbol)}" data-id="${esc(x.id)}">Cancel</button>` : ""}</div></div>`;
+}
+
+function ordersSheet(symbol, side) {
+  const p = (S.positions || []).find(x => x.symbol === symbol && x.side === side);
+  if (!p) return;
+  const o = p.orders || [];
+  let h = `<h3>${esc(sym(symbol))} · Open orders</h3>
+    <p>${cap1(p.side)}${p.leverage ? " " + levx(p) : ""} · Size ${n(p.notional, 0)} USDT · Entry price ${px(p.entry)} · Mark price ${px(p.mark)} · Unrealized PNL <span class="${pnlc(p.upnl)}">${signed(p.upnl)} USDT</span></p>`;
+  if (S.orders_at == null) h += `<div class="empty">${ordersNote(S)}</div>`;
+  else if (!o.length) h += `<div class="empty">No open orders.</div>`;
+  h += o.map(x => orderRow(x, p)).join("");
+  if (S.orders_at != null) h += `<p class="sub">${S.mode === "paper" ? "Demo account" : esc(EXN())} · updated ${new Date(S.orders_at * 1000).toLocaleTimeString()}${S.orders_error ? " · last update failed: " + esc(S.orders_error) : ""}</p>`;
+  openSheet(h + `<div class="acts"><button data-act="cancel">Close</button></div>`);
+}
+
+function posCard(p, s) {                         // a position, with the fields an exchange shows for it
+  const o = p.orders || [], tp = o.find(x => x.role === "target"), sl = o.find(x => x.role === "stop");
+  const adds = o.filter(x => x.role === "re-entry" || x.role === "add"), roi = p.margin > 0 ? p.upnl / p.margin : null;
+  let extra = ordersNote(s);
+  if (!extra && adds.length) {
+    const next = adds.reduce((a, b) => Math.abs(oAt(b) - p.mark) < Math.abs(oAt(a) - p.mark) ? b : a);
+    extra = `${adds.length} ${p.managed === "ladder" ? "DCA" : "add"} order${adds.length > 1 ? "s" : ""} open · next at ${px(oAt(next))}`;
+  }
+  return `<div class="pcard">
+    <div class="phead"><div><b>${esc(sym(p.symbol))}</b> <span class="chip ${p.side === "long" ? "long" : "short"}">${cap1(p.side)}</span>${p.leverage ? ` <span class="chip">${levx(p)}</span>` : ""}</div>
+      <span class="sub">${p.owner ? esc(p.owner) : "Manual"}</span></div>
+    <div class="pgrid two"><div><div class="k">Unrealized PNL (USDT)</div><div class="v2 ${pnlc(p.upnl)}">${signed(p.upnl)}</div></div>
+      <div class="ra"><div class="k">ROI</div><div class="v2 ${pnlc(p.upnl)}">${roi == null ? "-" : pct(roi, 2)}</div></div></div>
+    <div class="pgrid">${cell("Size (USDT)", n(p.notional, 0))}${cell("Margin (USDT)", n(p.margin))}${cell("Est. liq. price", p.liq ? px(p.liq) : "--", "ra")}
+      ${cell("Entry price", px(p.entry))}${cell("Mark price", px(p.mark))}${cell("TP / SL", (tp ? px(oAt(tp)) : "--") + " / " + (sl ? px(oAt(sl)) : "--"), "ra")}</div>
+    ${extra ? `<div class="sub" style="margin-top:8px">${extra}</div>` : ""}
+    <div class="pbtns ctl"><button class="small" data-act="of-open" data-sym="${esc(p.symbol)}" data-side="${esc(p.side)}">Add</button>
+      <button class="small" data-act="of-open" data-sym="${esc(p.symbol)}" data-side="${p.side === "long" ? "short" : "long"}">Close</button>
+      <button class="small" data-act="orders" data-symbol="${esc(p.symbol)}" data-side="${esc(p.side)}">Orders${o.length ? " (" + o.length + ")" : ""}</button>
+      ${!p.owner && p.plan ? `<button class="small" data-act="plan" data-symbol="${esc(p.symbol)}" data-side="${esc(p.side)}">DCA + TP</button>` : ""}</div></div>`;
+}
+
+function overview(s) {
+  const lo = Math.min(s.base * 0.8, s.equity * 0.95, s.floor || Infinity), hi = Math.max(s.goal * 1.05, s.equity * 1.02);
+  const at = x => Math.max(0, Math.min(100, 100 * (x - lo) / (hi - lo))).toFixed(1);
+  const up = s.upnl || 0, pos = s.positions || [], other = s.other_orders || [];
+  const nOrders = pos.reduce((a, p) => a + (p.orders || []).length, 0) + other.length;
+  const used = s.margin_used || 0, tot = used + Math.max(s.available || 0, 0);
+  let h = "";
+  if (s.hold) h += `<div class="card note"><h2>Profit is ready to transfer</h2>All positions are closed and <b>${n(s.hold.usdt)} USDT</b> is above the starting balance (${esc(WHY[s.hold.reason] || s.hold.reason)}, ${tm(s.hold.t)}).
+    This version does not transfer funds on ${esc(EXN())}. Transfer it yourself in the ${esc(EXN())} app, or raise the starting balance in Settings. Then press Resume: the account TP and the trailing stop restart from the current balance.
+    <div class="row ctl"><button class="pri" data-act="resume">Resume</button></div></div>`;
+  else if (s.paused) h += `<div class="card note"><b>Strategies paused.</b> They are not opening or closing positions. ${guards()} stay active.
+    <div class="row ctl"><button class="pri" data-act="resume">Resume</button></div></div>`;
+  if (s.cooldown_until) h += `<div class="card note">No new positions until ${tm(s.cooldown_until)} (cooldown after the trailing stop).</div>`;
+  if (s.bank_job) {
+    const j = s.bank_job;
+    h += `<div class="card note"><h2>Take profit in progress</h2>Step: <b>${esc(j.stage)}</b>${j.amount ? " · " + n(j.amount) + " USDT" : ""} · started ${tm(j.started)}${j.errors ? ` · <span class="bad">${j.errors} failed tries, still retrying</span>` : ""}</div>`;
+  }
+  h += `<div class="card"><div class="k">Total equity (USDT)</div><div class="big">${n(s.equity)}</div>
+    <div class="sub">Unrealized PNL <span class="${pnlc(up)}">${signed(up)}</span></div>
+    <div class="pgrid" style="margin-top:12px">${cell("Wallet balance", n(s.wallet))}${cell("Available", n(s.available))}${cell("Used margin", n(used), "ra")}</div>
+    <div class="mbar" title="share of the margin that is in use"><i style="width:${tot > 0 ? Math.min(100, 100 * used / tot).toFixed(1) : 0}%"></i></div>
+    ${s.off ? "" : `<div class="onoff ctl"><span class="sub">Bot is <b class="good">on</b></span><button class="small danger" data-act="bot-off">Turn the bot off</button></div>`}
+    ${s.off ? "" : `<div class="onoff ctl"><span class="sub">Advisor <b class="${s.advisor ? "good" : ""}">${s.advisor ? "on" : "off"}</b></span><button class="small" data-act="${s.advisor ? "adv-off" : "adv-on"}">${s.advisor ? "Turn Advisor off" : "Turn Advisor on"}</button></div>`}</div>`;
+  h += `<div class="card"><div class="stabs"><button class="${posView === "positions" ? "on" : ""}" data-act="pos-view" data-view="positions">Positions (${pos.length})</button>
+    <button class="${posView === "orders" ? "on" : ""}" data-act="pos-view" data-view="orders">Open orders (${nOrders})</button></div>`;
+  if (posView === "positions") {
+    if (!pos.length) h += `<div class="empty">No open positions.</div>`;
+    h += pos.map(p => posCard(p, s)).join("");
+    if (pos.length > 1) h += `<div class="row ctl"><button class="danger" data-act="closeall">Close all</button></div>`;
+  } else {
+    const note = ordersNote(s);
+    if (note) h += `<div class="empty">${note}</div>`;
+    else if (!nOrders) h += `<div class="empty">No open orders.</div>`;
+    for (const p of pos) h += (p.orders || []).map(x => orderRow(x, p)).join("");
+    h += other.map(x => orderRow(x, null)).join("");
+  }
+  h += `</div><div class="card"><h2>Account TP &amp; trailing stop</h2>
+    <div class="track"><div class="fill" style="width:${at(s.equity)}%"></div>
+      <div class="mark" style="left:${at(s.base)}%"><span>start</span></div>
+      ${s.floor ? `<div class="mark up" style="left:${at(s.floor)}%"><span>stop</span></div>` : ""}
+      <div class="mark" style="left:${at(s.goal)}%"><span>TP</span></div></div>
+    <div class="grid">${cell("Starting balance", n(s.base))}${cell("Account TP", n(s.goal))}
+      ${cell("Equity peak", n(s.high))}${cell("Trailing stop", s.floor_on === false ? "Off" : s.floor ? "closes at " + n(s.floor) : "starts at " + n(s.floor_arms_at))}
+      ${cell("Total position size", (s.account_leverage == null ? "-" : s.account_leverage.toFixed(2) + "x") + ` <span class="sub">/ max ${s.max_account_leverage}x</span>`)}
+      ${cell("Profit taken out", `<span class="good">${n(s.banked_total)}</span>`)}</div>
+    <div class="sub" style="margin-top:10px">Profit transfer: ${esc(s.bank_to)}</div>
+    <div class="row ctl">${s.paused || s.off ? "" : `<button data-act="pause">Pause strategies</button>`}${s.off ? "" : `<button data-act="cashout">Take profit now</button>`}</div></div>`;
+  if (s.banked.length) {
+    h += `<div class="card"><h2>Profit taken out</h2>`;
+    for (const b of s.banked.slice().reverse()) {
+      h += `<div class="item"><div class="l"><div class="t">${n(b.usdt)} USDT <span class="sub">${esc(WHY[b.reason] || b.reason)}</span></div><div class="sub">${tm(b.t)} · ${esc(b.note)}</div></div></div>`;
+    }
+    h += `</div>`;
+  }
+  return h;
+}
+
+function score(b) {
+  if (!b || (!b.n && !b.pos)) return "No signals yet.";
+  let t = b.n ? `${b.n} closed · ${b.wins} won (${Math.round(100 * b.wins / b.n)}%) · avg. PNL <b>${pct(b.sum / b.n, 2)}</b> · total <b>${pct(b.eq - 1)}</b>`
+              : "No closed signals yet.";
+  if (b.n) t += `<br>At the strategy's leverage (avg. ${(b.levsum / b.n).toFixed(1)}x): avg. ROI <b>${pct(b.msum / b.n, 1)}</b> per trade · ${b.liqs} liquidated`;
+  if (b.pos) t += `<br>Open now: ${b.pos > 0 ? "long" : "short"} from ${px(b.entry)}${b.lev ? " at " + b.lev + "x" : ""} · PNL ${pct(b.open, 2)} before fees`;
+  return t;
+}
+
+const isLad = x => x.kind === "ladder" || x.kind === "signal_ladder";
+const sizeText = x => isLad(x) ? `${(100 * x.risk_pct).toFixed(0)}% of equity as margin, ${x.exchange_leverage}x`
+  : x.size_mode === "auto" ? `${(100 * x.risk_pct).toFixed(1)}% of equity as margin, auto leverage up to ${x.exchange_leverage}x` : `${x.leverage}x equity`;
+const ruleLabel = x => { const k = META ? META.kinds[x.kind] : null; return (k ? k.label.split(" (")[0] : x.kind) + (k && k.fields.includes("timeframe") ? ", " + x.timeframe : ""); };
+
+function coinsPanel(s) {
+  const top = s.top || [], rule = s.strategies.find(x => x.id === s.coin_rule);
+  const vol = v => v == null ? "" : v >= 1e9 ? "$" + (v / 1e9).toFixed(2) + "B" : v >= 1e6 ? "$" + (v / 1e6).toFixed(0) + "M" : "$" + Math.round(v / 1e3) + "K";
+  let h = `<div class="card"><h2>Top 10 by 24h volume · ${esc(EXN())} USDT-M futures</h2>`;
+  if (!top.length) return h + `<div class="empty">Loading. The list ranks every ${esc(EXN())} futures pair by 24h volume and updates every 10 minutes.</div></div>`;
+  h += `<div class="sub">Auto On: the strategy below trades that pair. Off: no new positions there; an open position stays until it closes or you close it. Open long / Open short place your own order.</div>
+    <div class="kv" style="margin-top:8px"><span>Strategy for pairs you switch on</span><b>${rule ? esc(rule.name) : "none yet"}</b></div>
+    ${rule ? `<div class="sub">${esc(ruleLabel(rule))} · ${rule.long_only ? "long only" : "long &amp; short"} · ${esc(sizeText(rule))} per pair</div>` : ""}
+    <div class="row ctl" style="margin-top:8px"><button class="small" data-act="coin-rule">Change strategy</button></div>`;
+  const manual = r => (s.positions || []).some(p => p.symbol === r.symbol && !p.owner);
+  top.forEach((r, i) => {
+    const held = r.side ? `${cap1(r.side)} ${n(r.notional, 0)} USDT` : "";
+    const state = r.on ? `<span class="good">Auto On</span> · ${esc(r.rule)} · ${held || "no position"}`
+                       : "Auto Off" + (r.side ? ` · ${held}${manual(r) ? " (manual)" : " still open"}` : "");
+    h += `<div class="item"><div class="l"><div class="t">${r.outside ? "" : (i + 1) + ". "}${esc(sym(r.symbol))} <span class="sub">${r.outside ? (r.volume == null && !r.on ? "position still open" : "no longer in the top 10") : vol(r.volume) + (r.change == null ? "" : ` · <span class="${pnlc(r.change)}">${pct(r.change, 1)}</span>`)}</span></div>
+      <div class="sub">${state}</div>
+      <div class="row ctl tradebtns">${r.side
+        ? `<button class="small" data-act="of-open" data-sym="${esc(r.symbol)}" data-side="${esc(r.side)}">Add</button>
+           <button class="small" data-act="of-open" data-sym="${esc(r.symbol)}" data-side="${r.side === "long" ? "short" : "long"}">Close</button>`
+        : `<button class="small long" data-act="of-open" data-sym="${esc(r.symbol)}" data-side="long">Open long</button>
+           <button class="small short" data-act="of-open" data-sym="${esc(r.symbol)}" data-side="short">Open short</button>`}</div></div>
+      <div class="r ctl"><div class="k">Auto</div><button class="small sw${r.on ? " pri" : ""}" data-act="coin" data-sym="${esc(r.symbol)}">${r.on ? "On" : "Off"}</button></div></div>`;
+  });
+  return h + `<div class="sub" style="margin-top:8px">24h volume in USDT${s.top_at ? ", updated " + tm(s.top_at) : ""}. Total position size is capped at ${s.max_account_leverage}x equity (Settings &gt; Risk control); past that, new orders are smaller or skipped.</div></div>`;
+}
+
+function strategies(s) {
+  return `<div class="split"><div class="side">${coinsPanel(s)}</div><div class="main2">${strategyCards(s)}</div></div>`;
+}
+
+function strategyCards(s) {
+  let h = `<div class="row ctl" style="margin:0 0 12px"><button class="pri" data-act="s-add">Add strategy</button></div>`;
+  for (const x of s.strategies) {
+    const kind = META ? META.kinds[x.kind] : null, now = Date.now() / 1000;
+    const sig = x.target > 0 ? `<span class="chip long">LONG</span>` : x.target < 0 ? `<span class="chip short">SHORT</span>` : `<span class="chip">FLAT</span>`;
+    let info = "";
+    if (!x.enabled) info = "Off.";
+    else if (!x.ready) info = "Loading market data.";
+    else if (x.kind === "drop_reversal") {
+      info = `Change over the last ${x.drop_minutes} min: <b>${pct(x.move, 2)}</b> (opens at ${pct(-x.drop_pct, 1)})` + (x.until && x.until > now && x.target ? ` · holding until ${tm(x.until)}` : "");
+    } else if (x.kind === "ladder") {
+      const l = x.lad;
+      info = l ? `<b>Long open</b> · ${l.rungs} order${l.rungs > 1 ? "s" : ""} filled · Avg. entry price ${px(l.avg)}<br>TP <b>${px(l.tp)}</b>`
+                 + (l.rungs <= x.ladder_adds ? ` · next DCA order ${px(l.last * (1 - x.ladder_step))}` : " · no DCA orders left") + ` · max holding time ends ${tm(l.t0 + x.ladder_hours * 3600)}`
+               : `Waiting for a ${(100 * x.drop_pct).toFixed(1)}% drop within ${x.drop_minutes} min. Now: <b>${pct(x.move, 2)}</b>.`
+                 + (x.cool_until && x.cool_until > now ? ` Next trade allowed after ${tm(x.cool_until)}.` : "");
+    } else if (x.kind === "signal_ladder") {
+      const l = x.lad, fs = x.fastsig, lo = v => (100 * Math.max(0.002, v)).toFixed(2) + "%", word = d => d > 0 ? "long" : "short";
+      const tu = x.tpu, day = tu ? (tu.ratio <= 0.5 ? "a slow day" : tu.ratio >= 1.5 ? "a volatile day" : "between slow and volatile") : "";
+      const tpNote = x.tp_auto ? (tu ? ` (${tu.units} of ${x.vol_target} units: ${esc(sym(x.symbol))} is moving ${tu.ratio.toFixed(2)}x its usual, ${day})`
+                                     : ` (${x.vol_target} units: no volatility reading yet)`) : "";
+      if (l) {
+        const all = (l.sizes || []).length || x.ladder_adds + 1, byHand = (l.tags || []).filter(t => t).length;
+        info = `<b>${l.dir > 0 ? "Long" : "Short"} open${l.live ? "" : " (signals only, no orders)"}</b> · ${l.rungs}/${all} orders filled${byHand ? " (" + byHand + " manual)" : ""} · Avg. entry price ${px(l.avg)} · ${l.L}x`
+             + `<br>TP <b>${px(l.tp)}</b>${tpNote}` + (l.rungs < all ? ` · next DCA order ${px(l.levels[l.rungs - 1])}` : " · no DCA orders left") + (l.L > 1 ? ` · Liq. price ${px(l.liq)}` : "");
+        if (l.live && x.dca_one !== false && all - l.rungs > 1) info += `<br>One DCA order at a time: the next one is on ${esc(EXN())}, the other ${all - l.rungs - 1} ${all - l.rungs - 1 > 1 ? "are" : "is"} placed as each one fills.`;
+        if (l.tp_missing) info += `<br><span class="bad"><b>The TP order is not on ${esc(EXN())}.</b> It was refused: ${esc(l.tp_missing.why || "")}. The bot closes this trade at market price when the price reaches ${px(l.tp)}, while it is running, and tries the order again every 2 minutes.</span>`;
+        if ((l.dca_missing || []).length) info += `<br><span class="bad"><b>DCA order ${l.dca_missing.join(", ")} is not on ${esc(EXN())}.</b> The bot tries again every 2 minutes.</span>`;
+      } else if (fs) {
+        info = `Signals: <b>${fs.up} up · ${fs.down} down</b> of 7 · opens at ${x.fast_agree}${x.long_only ? " up" : ""}`
+             + (x.plan ? `<br>Next trade: TP ${lo(x.plan.tpf)}${tpNote} · DCA step ${lo(x.vol_step * fs.unit)} · ${x.plan.L}x${x.plan.L < x.plan.L_set ? " (lowered from " + x.plan.L_set + "x for this pair)" : ""} · ${n(x.plan.entry, 0)} USDT per order` : "");
+        if (x.wait) info += `<br>No new ${word(x.wait.dir)} until ${tm(x.wait.until)}. A ${word(-x.wait.dir)} can open right away.`;
+      } else info = "Loading market data.";
+      if (x.flip_on && (l || fs)) info += `<br>Reverses when the signals turn and the trade is more than ${n(x.flip_min_usdt)} USDT in profit after fees.`
+        + (x.flip ? ` Signals now point ${word(x.flip.dir)} (${x.flip.votes}/7). No reversal yet: ${esc(x.flip.why || "")}.` : "");
+      if (S.advisor) info += `<br>Advisor · last message: ` + (x.salert && x.salert.dir ? `<b>${x.salert.dir > 0 ? "LONG" : "SHORT"}</b> at ${px(x.salert.px)}, ${tm(x.salert.t)}` : "none yet");
+      if (x.block && !S.advisor) info += `<br><span class="bad"><b>Not trading.</b> ${esc(x.block)}</span>`;
+    } else if (x.kind === "ai") {
+      info = x.ai ? `Last answer ${tm(x.ai.t)}: <b>${esc(x.ai.action)}</b> at ${Math.round(100 * x.ai.confidence)}% confidence. ${esc(x.ai.reason)}` : "No answer yet.";
+    } else {
+      info = `Last closed ${esc(x.timeframe)} candle: ${px(x.last_close)}` + (x.min_volume_ratio > 0 && x.volume_ratio != null ? ` · volume ${x.volume_ratio.toFixed(2)}x average` : "");
+    }
+    if (x.enabled && x.min_buy_pct > 0) info += `<br>Buy-pressure filter: spot taker buy ratio ${x.flow == null ? "unknown" : (100 * x.flow).toFixed(1) + "%"} over ${esc(x.flow_window)} (needs ${(100 * x.min_buy_pct).toFixed(0)}%)`;
+    if (x.enabled && x.lev_why) info += `<br>Leverage for this signal: ${esc(x.lev_why)}`;
+    if (x.enabled && x.blocked) info += `<br><span class="warn">Its position was closed by SL, liquidation or on the exchange. Waiting for the next signal.</span>`;
+    if (x.enabled && x.err) info += `<br><span class="bad"><b>Error ${tm(x.err.t)}.</b> ${esc(x.err.msg)}</span>`;
+    const sizing = x.kind === "signal_ladder" ? `${(100 * x.risk_pct).toFixed(0)}% of equity · up to ${x.exchange_leverage}x`
+                 : isLad(x) ? `${(100 * x.risk_pct).toFixed(0)}% of equity · ${x.exchange_leverage}x`
+                 : x.size_mode === "auto" ? `auto leverage, up to ${x.exchange_leverage}x` : `${x.leverage}x equity · ${x.exchange_leverage}x leverage`;
+    const ls = x.lstat, board = isLad(x)
+      ? `<div class="k">Closed trades</div>` + (ls && ls.n ? splitBoard(ls) : "None yet.")
+      : `<div class="k">Signal stats · every signal counted as a demo trade, after fees</div>${score(x.book)}`;
+    h += `<div class="card"><div class="shead"><div><div class="t">${esc(x.name)}</div>
+      <div class="sub">${esc(kind ? kind.label : x.kind)} · ${esc(sym(x.symbol))}${kind && kind.fields.includes("timeframe") ? " · " + esc(x.timeframe) : ""}</div></div>${x.enabled ? sig : ""}</div>
+      <div class="chips"><span class="chip ${x.enabled ? "on" : "off"}">${x.enabled ? "ON" : "OFF"}</span>
+        <span class="chip ${x.block ? "stop" : x.trade ? "trade" : ""}">${x.block ? "NOT TRADING" : x.trade ? "AUTO-TRADING" : "SIGNALS ONLY"}</span><span class="chip">${esc(sizing)}</span><span class="chip">${x.long_only ? "Long only" : "Long &amp; short"}</span></div>
+      <div class="sub">${info}</div>
+      <div class="score">${board}</div>
+      <div class="row ctl"><button class="small" data-act="s-edit" data-id="${esc(x.id)}">Edit</button>
+        <button class="small" data-act="s-toggle" data-id="${esc(x.id)}">${x.enabled ? "Turn off" : "Turn on"}</button>
+        <button class="small" data-act="s-trade" data-id="${esc(x.id)}">${x.trade ? "Stop auto-trade" : "Start auto-trade"}</button>
+        <button class="small" data-act="s-copy" data-id="${esc(x.id)}">Copy to other pairs</button>
+        <button class="small" data-act="s-reset" data-id="${esc(x.id)}">Reset stats</button>
+        <button class="small danger" data-act="s-del" data-id="${esc(x.id)}">Delete</button></div></div>`;
+  }
+  if (!s.strategies.length) h += `<div class="card empty">No strategies yet. ${guards()} still watch the account.</div>`;
+  return h + `<div class="row ctl"><button data-act="s-add">Add strategy</button></div>`;
+}
+
+function rules(s) {
+  const kv = (k, v) => `<div class="kv"><span>${esc(k)}</span><b>${v}</b></div>`;
+  if (!s.settings) {
+    return `<div class="card"><h2>Risk control</h2>${kv("Starting balance", n(s.base))}${kv("Account TP: take profit at", n(s.goal))}${s.floor_on === false ? kv("Account trailing stop", "Off") : kv("Trailing stop starts protecting at", n(s.floor_arms_at))}
+      ${kv("Max size, all positions together", s.max_account_leverage + "x account")}${kv("Profit transfer", esc(s.bank_to))}</div>
+      <div class="card empty">Read-only page. To control the bot from here, put DASHBOARD_PASSWORD in the .env file and restart it.</div>`;
+  }
+  const g = s.settings.guard, a = s.settings.account, b = s.settings.bank, FP = CHOICE_LABELS.foreign_positions;
+  const cut = +(100 * g.floor_trail_pct).toFixed(2) + "%";
+  let h = `<div class="card"><h2>Risk control</h2>
+    ${kv("Starting balance", n(a.base_stake_usdt) + " USDT")}
+    ${kv("Account TP", gainTxt(g.goal_multiple) + " = " + usdt0(s.goal))}
+    ${kv("Account trailing stop", g.floor_on ? "On" : "Off")}
+    ${g.floor_on ? kv("Starts protecting at", gainTxt(g.floor_arm_multiple) + " = " + usdt0(s.floor_arms_at))
+      + kv("Closes after a fall of", cut + " from the peak")
+      + kv("Then waits", g.floor_cooldown_hours + " h") : ""}
+    ${kv("Max size, all positions", g.max_account_leverage + "x account = " + usdt0(s.equity * g.max_account_leverage))}
+    ${kv("Max size, one pair", g.max_position_leverage + "x account = " + usdt0(s.equity * g.max_position_leverage))}
+    ${kv("Manual position over a limit", esc(FP[g.foreign_positions] || g.foreign_positions))}
+    ${kv("Wait before a riskier change", s.lock_hours ? s.lock_hours + " h" : "none")}
+    <div class="row"><button data-act="r-edit">Edit</button></div></div>
+    ${s.can_bank === false ? `<div class="card"><h2>Profit transfer</h2><div class="sub">This version does not transfer funds on ${esc(EXN())}. At the account TP or the trailing stop the bot closes
+    all positions, pauses and tells you how much is above the starting balance. You transfer it in the ${esc(EXN())} app and press Resume.</div>${kv("Smallest profit to report", n(b.min_bank_usdt) + " USDT")}</div>`
+    : `<div class="card"><h2>Profit transfer</h2>
+    ${kv("Send profit to", b.destination === "external" ? "my own wallet (withdraw)" : esc(EXN()) + " spot wallet")}${kv("Coin", esc(b.coin))}
+    ${b.destination === "external" ? kv("Network", esc(b.network)) + kv("Withdrawal address", esc(b.address)) + kv("Smallest withdrawal", n(b.min_withdraw)) : ""}
+    <div class="row"><button data-act="b-edit">Edit</button></div></div>`}`;
+  if (s.changes.length) {
+    h += `<div class="card note"><h2>Pending changes</h2>`;
+    for (const c of s.changes) {
+      const parts = [];
+      for (const [sec, d] of Object.entries(c.change)) {
+        if (d && typeof d === "object") for (const [k, v] of Object.entries(d)) parts.push(`${(RULES[k] || {}).label || k}: ${setVal(k, v)}`); else parts.push(`${(RULES[sec] || {}).label || sec}: ${setVal(sec, d)}`);
+      }
+      h += `<div class="item"><div class="l"><div class="t">${esc(parts.join(", "))}</div><div class="sub">applies ${tm(c.at)}</div></div>
+        <div class="r"><button class="small" data-act="c-cancel" data-id="${esc(c.id)}">Cancel</button></div></div>`;
+    }
+    h += `</div>`;
+  }
+  return h + programCards() + keysCard() + modeCard() + `<div class="card"><h2>This device</h2>
+    <div class="row"><button data-act="logout">Sign out</button><button data-act="logout-all">Sign out every device</button><button data-act="pw-change">Change password</button></div></div>`;
+}
+
+function keysCard() {
+  if (!KEYS) return "";
+  const exs = KEYS.exchanges || [], cur = curEx(), other = new Set(exs.filter(e => !e.current).flatMap(e => e.keys)), mine = new Set(cur ? cur.keys : []);
+  const row = k => `<div class="item"><div class="l"><div class="t">${esc(k.label)}</div><div class="sub">${esc(k.what)} · ${k.set ? `<span class="good">set</span>${k.tail ? " · ends in " + esc(k.tail) : ""}${k.where === ".env file" ? " · from the .env file" : ""}` : "not set"}</div></div>
+      <div class="r">${KEYS.can_edit ? `<button class="small" data-act="k-set" data-id="${esc(k.id)}">${k.set ? "Replace" : "Set"}</button>${k.where === "app" ? ` <button class="small danger" data-act="k-del" data-id="${esc(k.id)}">Remove</button>` : ""}` : ""}</div></div>`;
+  let h = `<div class="card"><h2>API keys</h2><div class="sub">Kept on the bot's computer${KEYS.encrypted ? ", encrypted by Windows" : ""}.
+    After a key is saved the app shows only its last four characters.</div>`;
+  if (cur) h += `<div class="k" style="margin-top:10px">${esc(cur.name)}</div>`;
+  h += KEYS.keys.filter(k => mine.has(k.id)).map(row).join("");
+  if (cur) h += `<div class="k" style="margin-top:10px">Other services</div>`;
+  h += KEYS.keys.filter(k => !mine.has(k.id) && !other.has(k.id)).map(row).join("");
+  for (const e of exs.filter(e => !e.current)) {
+    h += `<div class="k" style="margin-top:10px">${esc(e.name)} (not in use)</div>` + KEYS.keys.filter(k => e.keys.includes(k.id)).map(row).join("");
+  }
+  if (!KEYS.can_edit) h += `<div class="sub" style="margin-top:8px">To change keys, open the app on the computer that runs the bot or through its https address. Plain http is not accepted for keys.</div>`;
+  return h + `</div>`;
+}
+
+function modeCard() {
+  if (!KEYS) return "";
+  const cur = (S && S.mode) || KEYS.mode, about = {paper: "demo trading: simulated account, live prices", dry_run: "reads your real account, places no orders", live: "real orders, real funds"};
+  let h = `<div class="card"><h2>Trading mode</h2><div class="sub">Now: <b>${esc(MODES[cur] || cur)}</b>. Each mode keeps its own strategies, risk settings and history.</div><div class="row">`;
+  for (const m of ["paper", "dry_run", "live"]) {
+    h += `<button class="${m === "live" ? "danger" : ""}" data-act="m-set" data-mode="${m}"${m === cur || !KEYS.can_edit ? " disabled" : ""}>${esc(MODES[m])}<br><small class="sub">${about[m]}</small></button>`;
+  }
+  h += `</div>`;
+  if (S && S.can_reset_practice) h += `<div class="row"><button data-act="p-reset">Reset demo balance to ${n(S.base, 0)} USDT</button></div>
+    <div class="sub">Closes every demo position and order and clears the position history and stats. Your strategies, pairs and settings stay.</div>`;
+  return h + `<div class="row"><button class="small" data-act="m-reset"${KEYS.can_edit ? "" : " disabled"}>Erase everything in ${esc(MODES[cur] || cur)}, strategies included</button></div></div>`;
+}
+
+function programCards() {
+  if (!APPSET || APPSET.error) return APPSET && APPSET.error ? `<div class="card note">Program settings could not be read: ${esc(APPSET.error)}</div>` : "";
+  const kv = (k, v) => `<div class="kv"><span>${esc(k)}</span><b>${v}</b></div>`, a = APPSET, f = a.fees, p2 = x => (100 * x).toFixed(3).replace(/0+$/, "").replace(/\.$/, "") + "%";
+  const t = a.alerts.ntfy_topic;
+  return `<div class="card"><h2>Phone alerts</h2>
+    <div class="sub">${t ? `<span class="good">On.</span> Alert name ends in ${esc(t.slice(-4))}. The bot pushes opened and closed positions, account TP and trailing-stop events and errors to the ntfy app.` : "Off. The bot can push opened and closed positions, account events and errors to your phone through the free ntfy app."}</div>
+    <div class="row"><button data-act="a-setup">${t ? "Change" : "Set up"}</button>${t ? `<button data-act="a-test">Send a test alert</button><button class="danger" data-act="a-off">Turn off</button>` : ""}</div></div>
+  <div class="card"><h2>Fees and timing</h2>
+    ${kv("Taker / maker fee", p2(f.taker) + " / " + p2(f.maker))}${kv("Slippage", p2(f.slippage))}${kv("Funding rate per day (signal stats)", p2(f.funding_per_day))}
+    ${kv("Checks the market every", a.poll_seconds + " s")}${kv("Stays signed in for", a.session_hours + " h")}${kv("Outside monitor", a.alerts.heartbeat_url ? "on" : "off")}
+    <div class="row"><button data-act="p-edit">Edit</button></div></div>
+  <div class="card"><h2>Who can open the app</h2>
+    <div class="sub">${a.home_network ? "This computer and devices on your home network (plain http)." : "This computer only."} Away from home it is reached through the secure tunnel. Address on this computer: http://localhost:${a.port}/</div>
+    <div class="row"><button data-act="n-edit"${a.can_edit_access ? "" : " disabled"}>Change</button></div></div>
+  <div class="card"><h2>Program version</h2>
+    ${kv("Version", "v" + esc(a.version || "?"))}${kv("Update source", a.update_repo ? esc(a.update_repo) : "not set")}
+    ${UPD ? (UPD.error ? `<div class="sub bad">${esc(UPD.error)}</div>` : UPD.newer
+      ? `<div class="sub"><b class="good">v${esc(UPD.latest)} is available.</b>${UPD.notes ? "<br>" + esc(UPD.notes).replace(/\n/g, "<br>") : ""}</div>`
+      : `<div class="sub">You have the latest version (v${esc(UPD.latest)} is the newest).</div>`) : ""}
+    <div class="sub">${a.can_update ? "Install downloads the new WeexBot.exe, checks it, and restarts the bot with it (about half a minute). Orders on the exchange stay where they are."
+      : "Run with Python: updates are installed by unzipping the new version."}</div>
+    <div class="row"><button data-act="u-check">Check for update</button>${UPD && UPD.newer && a.can_update ? `<button class="pri" data-act="u-install"${a.can_edit_access ? "" : " disabled"}>Install v${esc(UPD.latest)}</button>` : ""}
+      <button data-act="u-repo"${a.can_edit_access ? "" : " disabled"}>Update source</button></div></div>`;
+}
+
+function renderStarting() {
+  age("not running", true); $("mode").textContent = MODES[S.mode] || S.mode; $("tabs").hidden = true; showEx();
+  document.body.classList.remove("ro");
+  $("main").innerHTML = `<div class="card note"><h2>The bot is not running yet</h2>${esc(S.note)}<div class="sub" style="margin-top:6px">It keeps trying by itself. Nothing needs to be restarted once the cause is fixed.</div></div>` + keysCard() + modeCard()
+    + `<div class="card"><div class="row"><button data-act="logout">Sign out</button></div></div>`;
+}
+
+let logView = "trades";
+const money = v => `<b class="${pnlc(v)}">${signed(v)} USDT</b>`;
+const coinOf = s => s.split("/")[0];
+const HOW = {reversed: "Reversed (signals turned)", target: "TP", sale: "TP", stop: "SL", liquidated: "Liquidation", "time limit": "Max holding time", "closed by hand": "Manual close",
+             "closed outside the bot": "Closed on the exchange", "closed outside the ladder": "Closed on the exchange", "closed at the goal": "Account TP",
+             "closed at the floor": "Trailing stop", "closed at the cash-out": "Take profit now"};
+const KIND = {floor: "trailing stop", goal: "account TP", bank: "transfer", cap: "limit"};
+
+function log(s) {
+  const tr = (s.trades || []).slice().reverse();
+  let h = `<div class="card"><div class="stabs"><button class="${logView === "trades" ? "on" : ""}" data-act="log-view" data-view="trades">Position history</button>
+    <button class="${logView === "system" ? "on" : ""}" data-act="log-view" data-view="system">System log</button></div>`;
+  if (logView === "system") {
+    if (!s.events.length) h += `<div class="empty">Nothing yet.</div>`;
+    for (const e of s.events.slice().reverse()) {
+      const c = e.kind === "error" || e.kind === "floor" || e.kind === "security" ? "bad" : e.kind === "bank" || e.kind === "goal" ? "good" : e.kind === "cap" ? "warn" : "";
+      h += `<div class="ev"><time>${tm(e.t)}</time><div><b class="${c}">${esc(KIND[e.kind] || e.kind)}</b> ${esc(e.msg)}</div></div>`;
+    }
+    return h + `</div>`;
+  }
+  if (!tr.length) return h + `<div class="empty">No closed positions yet.</div></div>`;
+  h += `<div class="sub" style="margin:8px 0 2px">${tr.length} closed · Realized PNL ${money(tr.reduce((a, t) => a + t.usdt, 0))}</div>`;
+  for (const t of tr) {
+    h += `<button class="trade" data-act="trade" data-id="${esc(t.id)}"><span class="l"><span><b>${esc(sym(t.symbol))}</b> <span class="${t.dir > 0 ? "good" : "bad"}">${t.dir > 0 ? "Long" : "Short"}</span></span><small>${tm(t.t1)} · ${HOW[t.how] || "Closed"}</small></span>
+      <span class="r">${money(t.usdt)}<small>${t.result == null ? "" : "ROI " + pct(t.result, 2)}</small></span></button>`;
+  }
+  return h + `</div>`;
+}
+
+function tradeSheet(id) {
+  const t = (S.trades || []).find(x => x.id === id);
+  if (!t) return;
+  const side = t.dir > 0 ? "long" : "short";
+  const row = (a, b, c) => `<div class="item"><div class="l"><div class="t">${a}</div><div class="sub">${b}</div></div><div class="r"><div><b>${c}</b></div></div></div>`;
+  let h = `<h3>${esc(sym(t.symbol))} ${cap1(side)} · ${money(t.usdt)}</h3>`;
+  if (t.fills && t.fills.length) {
+    let k = 0;
+    t.fills.forEach((f, i) => { h += row(!i ? "Open " + side : f.hand || t.hand ? "Add (manual)" : "DCA order " + (++k), `${tm(f.t)} · ${n(f.usdt, 0)} USDT`, px(f.price)); });
+  } else {
+    h += row("Open " + side, tm(t.t0), t.first == null ? "-" : px(t.first));
+    if (t.entries > 1) h += row(`${t.entries - 1} more order${t.entries > 2 ? "s" : ""}`, t.hand ? "placed on the exchange: prices not recorded" : "prices not recorded: opened under an earlier version", "");
+  }
+  if (t.avg != null && t.entries > 1) h += row("Avg. entry price", `${t.entries} orders`, px(t.avg));
+  h += row(`Close ${side} · ${HOW[t.how] || "Closed"}`, tm(t.t1) + (String(t.how).startsWith("closed outside") ? " · price when detected" : ["target", "sale", "liquidated", "stop"].includes(t.how) ? "" : " · market price"), t.out == null ? "-" : px(t.out));
+  if (t.fees != null) h += row("Fees", t.hand ? "estimated at your fee rates" : "all orders of this trade", n(t.fees) + " USDT");
+  h += row("Realized PNL", (t.budget ? `ROI ${pct(t.result, 2)} on ${n(t.budget, 0)} USDT ${t.hand ? "margin" : "margin budget"}` : "ROI " + pct(t.result, 2)) + (t.L ? ` · ${t.L}x` : ""), money(t.usdt));
+  openSheet(h + `<p class="sub">${esc(t.hand ? "Manual" : t.rule)}</p><div class="acts"><button data-act="cancel">Close</button></div>`);
+}
+
+const usd = x => x == null ? "-" : "$" + (x >= 1e9 ? (x / 1e9).toFixed(2) + "B" : x >= 1e6 ? (x / 1e6).toFixed(1) + "M" : x >= 1e3 ? (x / 1e3).toFixed(0) + "K" : x.toFixed(0));
+const share = x => x == null ? `<b>-</b>` : `<b class="${x > 0.505 ? "good" : x < 0.495 ? "bad" : ""}">${(100 * x).toFixed(1)}%</b>`;
+
+function market(s) {
+  const kv = (k, v) => `<div class="kv"><span>${esc(k)}</span><b>${v}</b></div>`;
+  let h = "";
+  if ((s.board || []).length) {
+    h += `<div class="card"><h2>Signals right now</h2><div class="sub">How many of the 7 standard signals point up or down on each pair. A count, not a tested edge.</div>`;
+    for (const b of s.board.slice().sort((a, c) => (c.up + c.down) - (a.up + a.down))) {
+      h += `<div class="item" style="display:block"><div class="shead"><div class="t">${esc(sym(b.symbol))} <span class="sub">${px(b.price)}</span></div>
+        <div><span class="chip ${b.up ? "long" : ""}">${b.up} up</span> <span class="chip ${b.down ? "short" : ""}">${b.down} down</span></div></div>
+        <div class="chips">${b.error ? `<span class="sub">no data: ${esc(b.error)}</span>` : b.rows.map(r => `<span class="chip ${r[1] > 0 ? "on" : r[1] < 0 ? "trade" : ""}">${r[1] > 0 ? "▲" : r[1] < 0 ? "▼" : "·"} ${esc(r[0])}</span>`).join("")}</div></div>`;
+    }
+    h += `</div>`;
+  }
+  if (!s.market) {
+    return h + `<div class="card"><h2>Across exchanges</h2><div class="empty">Off. Paste a free Coinalyze key under Settings > API keys and this fills in at once:
+      taker buy ratio on spot and perps, open interest, funding rate, long/short ratio and liquidations.</div></div>`;
+  }
+  const m = s.market, coins = Object.values(m.coins || {}), W = ["15m", "1h", "4h", "24h"];
+  h += m.note && m.note !== "ok" ? `<div class="card note">Market feed: ${esc(m.note)}</div>` : "";
+  if (!coins.length) h += `<div class="card empty">Loading. Pairs come from the strategies that are on.</div>`;
+  for (const c of coins) {
+    const p = c.perp || {}, sp = c.spot || {}, age = Math.max(0, Math.round(Date.now() / 1000 - c.t)), lq = p.liq_usd || {}, ch = p.oi_chg || {};
+    h += `<div class="card"><div class="shead"><div><div class="t">${esc(c.coin)} <span class="sub">${px(c.price)}</span></div>
+      <div class="sub">across exchanges · updated ${age < 90 ? age + " s" : Math.round(age / 60) + " min"} ago</div></div>${age > 600 ? `<span class="chip trade">OLD</span>` : ""}</div>
+      <div class="k" style="margin-top:10px">Taker buy ratio (50% = balanced)</div>
+      <div class="mx"><span class="hd"></span>${W.map(w => `<span class="hd">${w}</span>`).join("")}
+        <span>Spot</span>${W.map(w => share((sp.buy_pct || {})[w])).join("")}
+        <span>Perps</span>${W.map(w => share((p.buy_pct || {})[w])).join("")}</div>
+      ${kv("Premium (perp vs spot)", pct(p.premium, 3))}
+      ${kv("Open interest", usd(p.oi_usd) + ` <span class="sub">1h ${pct(ch["1h"], 2)} · 24h ${pct(ch["24h"], 2)}</span>`)}
+      ${kv("Funding rate (Coinalyze)", p.funding == null ? "-" : Number(p.funding).toFixed(4))}
+      ${kv("Long/short ratio (accounts)", p.long_short == null ? "-" : Number(p.long_short).toFixed(2))}
+      ${kv("Liquidations, last 2 h", lq["2h"] ? `longs ${usd(lq["2h"].long)} · shorts ${usd(lq["2h"].short)}` : "-")}
+      ${kv("Liquidations, 24h", lq["24h"] ? `longs ${usd(lq["24h"].long)} · shorts ${usd(lq["24h"].short)}` : "-")}
+      <div class="tested">Spot: ${esc((sp.venues || []).join(", ") || "none")} · Perps: ${esc((p.venues || []).join(", ") || "none")} · data from Coinalyze. These inputs are untested as signals.</div></div>`;
+  }
+  return h;
+}
+
+// ---------------------------------------------------------------- manual orders
+let OF = null, lastLev = 5;
+const ofVal = id => { const el = $(id); return el && el.value.trim() !== "" ? Number(el.value) : null; };
+const ofLev = () => ofVal("of_lev") || 1;
+const ofRef = () => OF.type === "limit" ? ofVal("of_price") : OF.type === "trigger" ? ofVal("of_trigger") : OF.price;
+const numIn = (id, val, ph) => `<input type="number" inputmode="decimal" step="any" id="${id}" class="of"${val == null || val === "" ? "" : ` value="${val}"`}${ph ? ` placeholder="${ph}"` : ""}>`;
+
+function orderSheet(symbol, side) {
+  if (!S.can_order) return toast(S.mode === "dry_run" ? "Read-only mode: orders can't be placed. Switch to Demo or LIVE in Settings." : "Orders can't be placed right now.", true);
+  const pos = (S.positions || []).find(p => p.symbol === symbol), opt = S.order_options || {};
+  const close = !!pos && pos.side !== side, ladder = !!pos && pos.managed === "ladder", live = S.mode === "live";
+  const last = pos ? pos.mark : (S.prices || {})[symbol] || ((S.top || []).find(r => r.symbol === symbol) || {}).last || null;
+  OF = {symbol, name: sym(symbol), coin: symbol.split("/")[0], side: close ? pos.side : side, reduce: close, add: !!pos && !close, ladder, pos, price: last, type: "market", all: close};
+  const types = close ? (ladder ? ["market"] : ["limit", "market"]) : ["limit", "market"].concat(opt.trigger && !ladder ? ["trigger"] : []);
+  const tabs = `<div class="otabs">${types.map(t => `<button class="${t === "market" ? "on" : ""}" data-act="of-type" data-type="${t}">${cap1(t)}</button>`).join("")}</div>`;
+  const head = `<div class="ohead"><h3>${esc(OF.name)} <span class="sub">Perpetual</span></h3><span class="tag${live ? " live" : ""}">${live ? "LIVE" : "Demo"}</span></div>`;
+  const quick = `<div class="quick">${[25, 50, 75, 100].map(q => `<button class="small" data-act="of-pct" data-q="${q}">${q}%</button>`).join("")}</div>`;
+  let h;
+  if (close) {
+    h = head + `<p>Close ${OF.side} · Size ${n(pos.notional, 0)} USDT · Entry price ${px(pos.entry)} · Mark price ${px(pos.mark)} · Unrealized PNL <span class="${pnlc(pos.upnl)}">${signed(pos.upnl)} USDT</span></p>
+      ${ladder ? `<p>${esc(pos.owner)} is running on this pair. After a partial close it carries on with the smaller position and keeps its own TP order.</p>` : ""}${tabs}
+      <label class="f" data-of="limit" hidden>Price (USDT)${numIn("of_price", last)}</label>
+      <label class="f">Amount (USDT)${numIn("of_amount", +pos.notional.toFixed(2))}</label>${quick}`;
+  } else {
+    const fixed = pos && pos.leverage ? Math.round(pos.leverage) : null, lv = fixed || lastLev, up = side === "long";
+    h = head + `<p>${pos ? "Mark" : "Last"} price ${px(last)}${OF.add ? ` · adding to your ${OF.side} (${n(pos.notional, 0)} USDT)` : ""}</p>
+      ${ladder ? `<p>${esc(pos.owner)} is running on this pair. Your order joins it, and its TP moves to the new avg. entry price.</p>` : pos && pos.owner ? `<p>${esc(pos.owner)} manages this position and closes all of it on its exit signal.</p>` : ""}
+      <label class="f">Leverage · Isolated${fixed ? `<input type="text" value="${fixed}x (position leverage)" disabled><input type="hidden" id="of_lev" value="${fixed}">`
+        : `<select id="of_lev" class="of">${Array.from({length: S.max_leverage || 20}, (_, i) => `<option value="${i + 1}"${i + 1 === lv ? " selected" : ""}>${i + 1}x</option>`).join("")}</select>`}</label>${tabs}
+      <label class="f" data-of="limit" hidden>Price (USDT)${numIn("of_price", last)}</label>
+      <label class="f" data-of="trigger" hidden>Trigger price (USDT)${numIn("of_trigger")}
+        <span class="h">Places a market order once the price ${up ? "rises" : "falls"} to this. Set it ${up ? "above" : "below"} the last price. To ${up ? "buy lower" : "sell higher"}, use Limit.</span></label>
+      <label class="f">Amount (USDT)${numIn("of_amount", null, "0")}</label>${quick}
+      <div class="okv"><span>Available <b id="of_av"></b></span><span>Max open <b id="of_max"></b></span></div>
+      ${ladder || !opt.tp_sl ? "" : `<label class="c"><input type="checkbox" id="of_tpsl" class="of"><span>TP/SL</span></label>
+        <div id="of_tpslbox" hidden><label class="f">TP trigger price${numIn("of_tp")}</label><label class="f">SL trigger price${numIn("of_sl")}
+          <span class="h">Each closes the position at market price when the price reaches it.</span></label></div>`}
+      ${ladder ? "" : `<div data-of="limit" hidden><label class="f">Time in force<select id="of_tif">${(opt.tif || ["GTC"]).map(t => `<option value="${t}">${{GTC: "GTC · good till cancelled", IOC: "IOC · immediate or cancel", FOK: "FOK · fill or kill"}[t] || t}</option>`).join("")}</select></label>
+        ${opt.post_only ? `<label class="c"><input type="checkbox" id="of_post"><span>Post only</span></label>` : ""}</div>`}`;
+  }
+  h += `<div class="score" id="of_sum"></div><div class="acts"><button data-act="cancel">Cancel</button>
+    <button class="${(OF.side === "long") !== close ? "long" : "short"} solid" data-act="ok">${close ? "Close" : "Open"} ${OF.side}</button></div>`;
+  openSheet(h, orderSend);
+  ofSync();
+}
+
+function ofCap() {            // the most margin one more order can use: the available balance, and what the position limits leave
+  const L = ofLev(), held = OF.pos ? OF.pos.notional : 0, tot = (S.positions || []).reduce((a, p) => a + p.notional, 0);
+  let m = Math.max(0, (S.available || 0) * 0.985);
+  if (S.caps_on && S.equity > 0) m = Math.min(m, Math.max(0, S.max_position_leverage * S.equity - held) / L, Math.max(0, S.max_account_leverage * S.equity - tot - (S.resting_usdt || 0)) / L);
+  return m;
+}
+
+function ofSync() {
+  if (!OF || $("sheet").hidden) return;
+  for (const el of $("sheetbox").querySelectorAll("[data-of]")) el.hidden = el.dataset.of !== OF.type;
+  for (const b of $("sheetbox").querySelectorAll("[data-act='of-type']")) b.classList.toggle("on", b.dataset.type === OF.type);
+  if ($("of_tpslbox")) $("of_tpslbox").hidden = !$("of_tpsl").checked;
+  const box = $("of_sum"), ref = ofRef(), p = OF.pos, d = OF.side === "long" ? 1 : -1;
+  if (!box) return;
+  if (OF.reduce) {
+    const amt = Math.min(ofVal("of_amount") || 0, p.notional), part = p.notional > 0 ? amt / p.notional : 0;
+    const at = OF.type === "limit" && ref ? ref : p.mark, gain = d * (amt / p.mark) * (at - p.entry);
+    box.innerHTML = amt > 0 ? `Closes <b>${Math.round(100 * part)}%</b> of the position · Est. PNL <b class="${pnlc(gain)}">${signed(gain)} USDT</b> before fees`
+      + (OF.all && OF.type === "market" && p.owner ? `<br>Closing the entire position also stops auto-trade for ${esc(p.owner)}, so it is not reopened.` : "") : "Enter the amount to close.";
+    return;
+  }
+  const L = ofLev(), max = ofCap() * L, amt = ofVal("of_amount") || 0, m = amt / L;
+  if ($("of_av")) { $("of_av").textContent = n(S.available) + " USDT"; $("of_max").textContent = n(max, 0) + " USDT"; }
+  if (!(amt > 0)) { box.innerHTML = "Amount = order size in USDT. Margin = amount / leverage."; return; }
+  let t = `Margin <b>${n(m)} USDT</b>${ref ? ` · Qty <b>${px(amt / ref)} ${esc(OF.coin)}</b>` : ""}`;
+  if (ref) {
+    const q0 = p ? p.notional / p.mark : 0, avg = p ? (q0 * p.entry + amt) / (q0 + amt / ref) : ref;
+    if (p) t += `<br>New avg. entry price ≈ ${px(avg)}`;
+    if (L > 1) { const liq = avg * (1 - d * (1 / L - 0.005)); t += `${p ? " · " : "<br>"}Est. liq. price ${px(liq)} (${(100 * Math.abs(liq / ref - 1)).toFixed(1)}% ${d > 0 ? "below" : "above"})`; }
+  }
+  if (m > (S.available || 0)) t += `<br><span class="bad">Insufficient balance: needs ${n(m)} USDT margin, ${n(S.available)} available.</span>`;
+  else if (amt < (S.min_order_usdt || 0)) t += `<br><span class="bad">Below the minimum order size (${n(S.min_order_usdt, 0)} USDT).</span>`;
+  else if (amt > max + 0.5) t += `<br><span class="bad">Above your position limit (Settings &gt; Risk control). Max open: ${n(max, 0)} USDT.</span>`;
+  box.innerHTML = t;
+}
+
+function orderSend() {
+  const bad = x => x != null && !(isFinite(x) && x > 0), fail = "Order failed: ";
+  const a = {symbol: OF.symbol, side: OF.side, type: OF.type}, amt = ofVal("of_amount");
+  if (OF.type === "limit") { a.price = ofVal("of_price"); if (!a.price || bad(a.price)) return toast("Enter the price.", true); a.tif = $("of_tif") ? $("of_tif").value : "GTC"; a.post_only = !!($("of_post") && $("of_post").checked); }
+  if (OF.type === "trigger") { a.trigger = ofVal("of_trigger"); if (!a.trigger || bad(a.trigger)) return toast("Enter the trigger price.", true); }
+  if (!amt || bad(amt)) return toast("Enter the amount.", true);
+  if (OF.reduce) {
+    a.reduce = true; a.size = amt;
+    if (OF.all) a.all = true;
+  } else {
+    a.leverage = ofLev(); a.margin = amt / a.leverage;
+    if ($("of_tpsl") && $("of_tpsl").checked) {
+      a.tp = ofVal("of_tp"); a.sl = ofVal("of_sl");
+      if (bad(a.tp) || bad(a.sl)) return toast("TP and SL need a price above zero, or leave them empty.", true);
+    }
+    if (!OF.pos) lastLev = a.leverage || lastLev;
+  }
+  const send = () => cmd("order", a, undefined, fail);
+  if (S.mode !== "live") return send();
+  const word = (OF.reduce ? "Close " : "Open ") + OF.side;           // real funds: one more look before it goes out
+  const text = `${word} ${OF.name} · ${cap1(a.type)}`
+    + (a.type === "limit" ? ` @ ${px(a.price)}${a.tif && a.tif !== "GTC" ? " " + a.tif : ""}${a.post_only ? " · Post only" : ""}` : a.type === "trigger" ? ` · trigger ${px(a.trigger)}` : "")
+    + ` · Amount ${n(amt, 0)} USDT` + (OF.reduce ? "" : ` · Margin ${n(a.margin)} USDT · ${a.leverage}x`)
+    + (a.tp ? ` · TP ${px(a.tp)}` : "") + (a.sl ? ` · SL ${px(a.sl)}` : "") + `. Real order on ${EXN()}.`;
+  confirmSheet("Confirm order", text, cap1(word), send, true);
+}
+
+// ---------------------------------------------------------------- DCA + TP orders for a manual position
+// Each new manual position is asked about once on this device, wherever it was opened (here or on the exchange itself).
+// After No, the DCA + TP button on its card opens the same question again.
+let ASKED = null;
+function asked() {
+  if (!ASKED) {
+    ASKED = {};
+    try { ASKED = JSON.parse(localStorage.getItem("plan_asked") || "{}") || {}; } catch (e) { ASKED = {}; }
+  }
+  return ASKED;
+}
+function askedSet(k) {
+  const a = asked(), old = Date.now() - 45 * 86400e3;
+  a[k] = Date.now();
+  for (const x of Object.keys(a)) if (a[x] < old) delete a[x];
+  try { localStorage.setItem("plan_asked", JSON.stringify(a)); } catch (e) { /* kept for this visit only */ }
+}
+const askKey = p => [S.exchange || "", S.mode, p.symbol, p.side, p.since || 0].join("|");
+
+function planSheet(symbol, side) {
+  const p = (S.positions || []).find(x => x.symbol === symbol && x.side === side);
+  if (!p) return;
+  const pl = p.plan;
+  if (!pl) return toast("No DCA + TP plan for this position right now.", true);
+  askedSet(askKey(p));
+  const long = side === "long", n1 = pl.dca.length, live = S.mode === "live";
+  const lim = (p.orders || []).filter(o => o.price).length, trg = (p.orders || []).filter(o => !o.price && o.trigger).length;
+  const row = (a, b, c, d) => `<div class="item"><div class="l"><div class="t">${a}</div><div class="sub">${b}</div></div><div class="r"><div><b>${c}</b></div><div class="sub">${d}</div></div></div>`;
+  let h = `<div class="ohead"><h3>Add DCA and TP orders?</h3><span class="tag${live ? " live" : ""}">${esc(MODES[S.mode] || S.mode)}</span></div>
+    <p><b>${esc(sym(symbol))}</b> · <span class="${long ? "good" : "bad"}">${cap1(side)}</span>${p.leverage ? " " + levx(p) : ""} · Size ${n(p.notional, 0)} USDT · Entry price ${px(p.entry)}</p>
+    <p class="sub">The orders ${esc(pl.from)} would place: TP ${(100 * pl.tpf).toFixed(2)}% from the entry price, DCA orders ${(100 * pl.stepf).toFixed(2)}% apart${pl.anchor === "mark" ? ", counted from the mark price because the position is behind its entry price" : ""}.</p>`;
+  h += row(`TP · <span class="${long ? "bad" : "good"}">Close ${side}</span>`, "Limit · entire position", px(pl.tp), dist(pl.tp, p.mark));
+  pl.dca.forEach((x, i) => { h += row(`DCA order ${i + 1} · <span class="${long ? "good" : "bad"}">Open ${side}</span>`, `Limit · ${n(x.usdt, 0)} USDT`, px(x.price), dist(x.price, p.mark)); });
+  if (n1 > 1 && pl.one) h += `<p class="sub">One at a time: only DCA order 1 is placed now. Each next one is placed when the one before it fills, so the rest do not hold your available balance.</p>`;
+  if (!n1) h += `<p class="sub">No DCA orders: ${esc(pl.why || "none fit")}.</p>`;
+  else if (pl.why) h += `<p class="sub">${n1} of ${pl.want} DCA orders: ${esc(pl.why)}.</p>`;
+  h += `<div class="score">${n1 ? `If every DCA order fills: Size <b>${n(pl.total, 0)} USDT</b> · Margin <b>+${n(pl.margin)} USDT</b> · Avg. entry price ${px(pl.avg)}${pl.liq ? " · Est. liq. price " + px(pl.liq) : ""}<br>` : ""}
+    The TP moves to the new avg. entry price after each DCA fill.${lim ? ` The ${lim} limit order${lim > 1 ? "s" : ""} already open on this pair ${lim > 1 ? "are" : "is"} cancelled and replaced by these.` : ""}${trg ? " Your TP/SL trigger orders stay." : ""}</div>
+    <div class="acts"><button data-act="cancel">No</button><button class="pri" data-act="ok">Yes</button></div>`;
+  openSheet(h, () => cmd("hand_ladder", {symbol, side, tp: pl.tp, key: pl.key}, undefined, "Not placed: "));
+}
+
+function maybePlan() {
+  if (!S || S.starting || !S.control || !S.positions || !$("sheet").hidden || busy) return;
+  if (/^(INPUT|SELECT|TEXTAREA)$/.test((document.activeElement || {}).tagName || "")) return;      // not while something is being typed
+  const p = S.positions.find(x => !x.owner && x.plan && x.since && !asked()[askKey(x)]);
+  if (p) planSheet(p.symbol, p.side);
+}
+
+const PANES = {overview, strategies, market, rules, log};
+
+function render() {
+  const a = Date.now() / 1000 - S.time;
+  age(a < 120 ? "connected" : "last update " + Math.round(a / 60) + " min ago", a >= 120);
+  $("mode").textContent = (MODES[S.mode] || S.mode) + (S.off ? " · OFF" : S.advisor ? " · ADVISOR" : "");
+  $("mode").className = "tag" + (S.mode === "live" ? " live" : "");
+  showEx();
+  document.body.classList.toggle("ro", !S.control);
+  $("tabs").hidden = false;
+  for (const b of $("tabs").children) b.classList.toggle("on", b.dataset.tab === tab);
+  document.body.classList.toggle("wide", tab === "strategies");
+  const f = S.fail;                                  // the bot's checks are failing: said here, with the reason, not only in bot.log
+  const off = S.off ? `<div class="card offc"><h2>The bot is off</h2>It is not placing, moving or cancelling any orders. ${guards()} are not acting.
+    Positions stay open, and orders already on the exchange can still fill.
+    <div class="row ctl"><button class="pri" data-act="bot-on">Turn the bot on</button></div></div>`
+    : S.advisor ? `<div class="card offc"><h2>Advisor is on</h2>The bot reads the signals and sends you a message each time a strategy's signals agree on long or short.
+    It places, moves and cancels no orders. ${guards()} are not acting. Positions stay open, and orders already on the exchange can still fill.
+    <div class="row ctl"><button class="pri" data-act="adv-off">Turn Advisor off</button></div></div>` : "";
+  $("main").innerHTML = off + (f ? `<div class="card note"><b>The bot's last ${f.n} checks failed.</b> ${esc(f.msg)}
+    <div class="sub" style="margin-top:6px">What you see below is from the last check that worked. Positions and orders are not being watched until this clears. It keeps trying by itself.</div></div>` : "") + PANES[tab](S);
+}
+
+// ---------------------------------------------------------------- actions
+const strat = id => S.strategies.find(x => x.id === id);
+const orders = () => S.mode === "live" ? "real orders on " + EXN() : S.mode === "paper" ? "demo orders" : "no orders (read-only mode only reports)";
+
+function editStrategy(x) {
+  const k = META.kinds[x.kind];
+  formSheet("Edit " + x.name, `<p>${esc(k.about)} Changing the strategy's own settings resets its stats.</p>` + presetsHtml(x.kind), strategyKeys(x.kind), x, descsFor(x.kind, x), "Save",
+            v => cmd("strategy_set", {id: x.id, fields: v}));
+}
+
+function addStrategy() {
+  let h = `<h3>Add strategy</h3><p>Pick the type. On the next screen a preset fills in fast (5m), medium (15m) or slow (1d) settings. A new strategy starts as signals only: its signals are tracked and no orders are placed until you press Start auto-trade or switch a pair on with it.</p>`;
+  for (const [id, k] of Object.entries(META.kinds)) {
+    h += `<button class="pick" data-act="s-new" data-kind="${esc(id)}"><b>${esc(k.label)}</b><small>${esc(k.about)}</small></button>`;
+  }
+  openSheet(h + `<div class="acts"><button data-act="cancel">Cancel</button></div>`);
+}
+
+function newStrategy(kind) {
+  const k = META.kinds[kind], vals = {};
+  for (const [f, d] of Object.entries(META.fields)) vals[f] = d.default;
+  vals.name = k.label.split(" (")[0] + " BTC";
+  if (k.presets && (kind === "ladder" || kind === "signal_ladder")) Object.assign(vals, {risk_pct: 0.2}, k.presets[0].fields);
+  formSheet(k.label, `<p>${esc(k.about)}</p>` + presetsHtml(kind), strategyKeys(kind), vals, descsFor(kind), "Add (signals only)",
+            v => cmd("strategy_add", {fields: Object.assign(v, {kind})}));
+}
+
+function editRules() {
+  const g = S.settings.guard, vals = Object.assign({base_stake_usdt: S.settings.account.base_stake_usdt, lock_hours: S.lock_hours,
+                                                    wallet_includes_upnl: !!S.settings.account.wallet_includes_upnl}, g);
+  const keys = ["#Your money", "base_stake_usdt", "#Take profit for the whole account", "goal_multiple",
+                "#Trailing stop for the whole account", "floor_on", "floor_arm_multiple", "floor_trail_pct", "floor_cooldown_hours",
+                "#Position size limits", "max_account_leverage", "max_position_leverage", "foreign_positions",
+                "#Safety", "lock_hours", "wallet_includes_upnl"];
+  const intro = S.lock_hours ? `<p>Safer changes apply at once. Changes that raise risk wait ${S.lock_hours} h.</p>` : "";
+  const descs = Object.assign({}, RULES);
+  if (S.can_bank === false) descs.goal_multiple = Object.assign({}, RULES.goal_multiple,     // no transfers on this exchange: say what happens instead
+    {hint: "At this profit the bot closes every position, pauses, and tells you how much is above the starting balance."});
+  formSheet("Risk control", intro, keys, vals, descs, "Save", v => {
+    const guard = Object.assign({}, v), account = {base_stake_usdt: v.base_stake_usdt, wallet_includes_upnl: v.wallet_includes_upnl}, lock_hours = v.lock_hours;
+    delete guard.base_stake_usdt; delete guard.lock_hours; delete guard.wallet_includes_upnl;
+    if (!guard.floor_on) for (const k of FLOOR_FIELDS) delete guard[k];        // off: its settings were not shown, and stay as saved
+    cmd("settings_set", {account, guard, lock_hours});
+  });
+}
+
+function editBank() {
+  formSheet("Profit transfer", `<p>You will be asked for your password to save this.</p>`, ["destination", "coin", "network", "address", "min_withdraw", "min_bank_usdt"],
+            S.settings.bank, RULES, "Save", v => cmd("settings_set", {bank: v}));
+}
+
+const ACTIONS = {
+  tab: d => { tab = d.tab; render(); window.scrollTo(0, 0); },
+  login: () => login(),
+  setup: () => setup(),
+  "k-set": d => {
+    const k = KEYS.keys.find(x => x.id === d.id);
+    openSheet(`<h3>${esc(k.label)}</h3><p>${esc(k.what)}. Paste it here; it is saved on the bot's computer and never shown again.</p>
+      <label class="f">Key<input type="password" id="kv" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+      <label class="f">Your app password<input type="password" id="kp" autocomplete="current-password"></label>${acts("Save")}`,
+      () => call("api/keys/set", {id: d.id, value: $("kv").value, password: $("kp").value}));
+  },
+  "k-del": d => openSheet(`<h3>Remove this key?</h3><p>${esc(KEYS.keys.find(x => x.id === d.id).label)} is deleted from the bot's computer.</p>
+      <label class="f">Your app password<input type="password" id="kp" autocomplete="current-password"></label>${acts("Remove", true)}`,
+      () => call("api/keys/remove", {id: d.id, password: $("kp").value})),
+  "m-set": d => {
+    const live = d.mode === "live";
+    const can = (curEx() || {}).can_bank !== false;
+    const text = {paper: `Demo trading: a simulated account on live prices. No orders go to ${EXN()}.`, dry_run: `Reads your real ${EXN()} account and logs what it would do. No orders are placed.`,
+                  live: can ? "Real orders, real funds, real withdrawals to the address set in Settings." : `Real orders and real funds on ${EXN()}.`}[d.mode];
+    openSheet(`<h3>Switch to ${esc(MODES[d.mode])}?</h3><p>${esc(text)} The bot restarts in that mode with that mode's own strategies and risk settings.</p>
+      ${live ? `<label class="f">Type LIVE to confirm<input type="text" id="mc" autocomplete="off" autocapitalize="characters" spellcheck="false"></label>` : ""}
+      <label class="f">Your app password<input type="password" id="kp" autocomplete="current-password"></label>${acts("Switch", live)}`,
+      async () => { if (await call("api/mode", {mode: d.mode, password: $("kp").value, confirm: live ? $("mc").value.trim() : ""})) { META = null; tab = "overview"; } });
+  },
+
+  "a-setup": () => {
+    const cur = APPSET.alerts.ntfy_topic, rnd = "tradebot-" + Array.from(crypto.getRandomValues(new Uint8Array(12)), b => "abcdefghijkmnpqrstuvwxyz23456789"[b % 32]).join("");
+    formSheet("Phone alerts", `<p>1. Install the free app <b>ntfy</b> on your phone.<br>2. In it, tap + and subscribe to the alert name below, typed exactly.<br>3. Save here, then press "Send a test alert".</p>`,
+              ["ntfy_topic"], {ntfy_topic: cur || rnd}, PROGRAM, "Save", v => call("api/app", v));
+  },
+  "a-test": () => call("api/alert-test", {}),
+  "a-off": () => confirmSheet("Turn phone alerts off?", "The bot stops pushing alerts. The log in the app is not affected.", "Turn off", () => call("api/app", {ntfy_topic: ""}), true),
+  "p-edit": () => formSheet("Fees and timing", `<p>Fees are used by Demo mode and by the signal stats. Changing fees or the check interval restarts the bot (a few seconds).</p>`,
+              ["taker", "maker", "slippage", "funding_per_day", "poll_seconds", "session_hours", "heartbeat_url"],
+              Object.assign({poll_seconds: APPSET.poll_seconds, session_hours: APPSET.session_hours, heartbeat_url: APPSET.alerts.heartbeat_url}, APPSET.fees), PROGRAM, "Save",
+              v => { const ch = {}; const f = {taker: v.taker, maker: v.maker, slippage: v.slippage, funding_per_day: v.funding_per_day};
+                     if (JSON.stringify(f) !== JSON.stringify(APPSET.fees)) ch.fees = f;
+                     if (v.poll_seconds !== APPSET.poll_seconds) ch.poll_seconds = v.poll_seconds;
+                     if (v.session_hours !== APPSET.session_hours) ch.session_hours = v.session_hours;
+                     if (v.heartbeat_url !== APPSET.alerts.heartbeat_url) ch.heartbeat_url = v.heartbeat_url;
+                     if (!Object.keys(ch).length) return toast("Nothing changed."); call("api/app", ch); }),
+  "u-check": async () => {
+    toast("Checking...", false, true);
+    try { const r = await fetch("api/update", {cache: "no-store", credentials: "same-origin"}); UPD = await r.json(); } catch (e) { UPD = {error: "no connection to the bot"}; }
+    toast(UPD.error ? UPD.error : UPD.newer ? `v${UPD.latest} is available.` : "You have the latest version.", !!UPD.error); render();
+  },
+  "u-install": () => openSheet(`<h3>Install v${esc(UPD.latest)}?</h3><p>The bot downloads the new version, checks it against its checksum, closes and starts again with it. That takes about half a minute; orders already on ${esc(EXN())} stay there and can fill meanwhile. Reload this page after that.</p>
+      <label class="f">Your app password<input type="password" id="kp" autocomplete="current-password"></label>${acts("Install")}`,
+      () => call("api/update", {password: $("kp").value})),
+  "u-repo": () => openSheet(`<h3>Update source</h3><p>The GitHub repository the new versions come from, written as owner/name. Only change this to a repository you control: whatever it publishes runs on this computer.</p>
+      <label class="f">Repository<input id="ur" value="${esc(APPSET.update_repo || "")}" placeholder="owner/name"></label>
+      <label class="f">Your app password<input type="password" id="kp" autocomplete="current-password"></label>${acts("Save")}`,
+      () => call("api/app", {update_repo: $("ur").value, password: $("kp").value})),
+  "n-edit": () => openSheet(`<h3>Who can open the app</h3><p>Changing this restarts the app's own web server. If you change the port, reopen the app at the new address.</p>`
+              + field("home_network", APPSET.home_network, PROGRAM.home_network) + field("port", APPSET.port, PROGRAM.port)
+              + `<label class="f">Your app password<input type="password" id="kp" autocomplete="current-password"></label>${acts("Save")}`,
+              () => { let v; try { v = readForm(); } catch (e) { return toast(e.message, true); }
+                      const ch = {password: $("kp").value}; if (v.home_network !== APPSET.home_network) ch.home_network = v.home_network; if (v.port !== APPSET.port) ch.port = v.port;
+                      if (Object.keys(ch).length < 2) return toast("Nothing changed."); call("api/app", ch); }),
+  "m-reset": () => openSheet(`<h3>Reset ${esc(MODES[(S && S.mode) || KEYS.mode])} to the built-in defaults?</h3><p>This mode's strategies, risk settings, stats and history are erased and it starts again as new. Open positions on the exchange are not touched. Keys, password and the other modes are kept.</p>
+      <label class="f">Your app password<input type="password" id="kp" autocomplete="current-password"></label>${acts("Reset", true)}`,
+      () => call("api/reset-mode", {password: $("kp").value})),
+  "pw-change": () => openSheet(`<h3>Change the app password</h3><p>Every other device is signed out.</p>
+      <label class="f">Current password<input type="password" id="po" autocomplete="current-password"></label>
+      <label class="f">New password (10+ characters)<input type="password" id="pn1" autocomplete="new-password"></label>
+      <label class="f">New password again<input type="password" id="pn2" autocomplete="new-password"></label>${acts("Change")}`,
+      () => { if ($("pn1").value !== $("pn2").value) return toast("The two new passwords are not the same.", true); call("api/password", {old: $("po").value, new: $("pn1").value}); }),
+  cancel: () => closeSheet(),
+  "p-reset": () => confirmSheet("Reset the demo balance?", `The demo account goes back to ${n(S.base, 0)} USDT. Its positions and open orders are closed, and the position history and stats are cleared. Your strategies, the pairs that are on and your settings stay as they are.`,
+                               "Reset balance", () => cmd("paper_reset"), true),
+  trade: d => tradeSheet(d.id),
+  "log-view": d => { logView = d.view; render(); },
+  ok: () => { if (okFn) okFn(); },
+  pause: () => confirmSheet("Pause strategies?", "They stop opening and closing positions. Open positions stay open. " + guards() + " stay active.", "Pause", () => cmd("pause")),
+  resume: () => cmd("resume"),
+  "bot-off": () => {
+    const nO = (S.positions || []).reduce((a, p) => a + (p.orders || []).length, 0) + (S.other_orders || []).length;
+    confirmSheet("Turn the bot off?", "The bot stops completely. It places, moves and cancels no orders, and " + guards().replace(/^The/, "the") + " stop acting. Open positions stay open. "
+      + (nO ? `The ${nO} order${nO > 1 ? "s" : ""} already on ${EXN()} stay${nO > 1 ? "" : "s"} there and can still fill. ` : "")
+      + "Buttons you tap yourself (Close, Add, Cancel) still work. It stays off, also after a restart, until you turn it on here.", "Turn off", () => cmd("bot_off"), true);
+  },
+  "adv-on": () => {
+    const nO = (S.positions || []).reduce((a, p) => a + (p.orders || []).length, 0) + (S.other_orders || []).length;
+    confirmSheet("Turn Advisor on?", "The bot stops trading and only reads. Each time a strategy's signals agree on long or short, you get a message with the price and where it sits in the last 24 h range. "
+      + "It places, moves and cancels no orders, and " + guards().replace(/^The/, "the") + " stop acting. Open positions stay open"
+      + (nO ? `; the ${nO} order${nO > 1 ? "s" : ""} already on ${EXN()} stay${nO > 1 ? "" : "s"} there and can still fill, but a TP is not moved after a DCA fill` : "")
+      + ". Buttons you tap yourself (Close, Add, Cancel, orders) still work. It stays on, also after a restart, until you turn it off here.", "Turn on", () => cmd("advisor_on"));
+  },
+  "adv-off": () => confirmSheet("Turn Advisor off?", "The bot trades again at its next check: " + (S.paused ? "strategies stay paused until you press Resume; " : "strategies, ")
+      + guards().replace(/^The/, "the") + " act again.", "Turn off", () => cmd("advisor_off"), S.mode === "live"),
+  "bot-on": () => confirmSheet("Turn the bot on?", "It starts working again at its next check: " + (S.paused ? "strategies stay paused until you press Resume; " : "strategies, ")
+      + guards().replace(/^The/, "the") + " act again." + (S.floor_on === false ? "" : " The trailing stop measures from your equity as it is now."), "Turn on", () => cmd("bot_on"), S.mode === "live"),
+  cashout: () => confirmSheet("Take profit now?", `Closes all positions at market price and takes out everything above the starting balance (${n(S.base)} USDT). Profit transfer: ${S.bank_to}.`, "Take profit", () => cmd("cash_out"), true),
+  closeall: () => confirmSheet("Close all positions?", "All positions are closed at market price. Strategies pause until you press Resume.", "Close all", () => cmd("close_all"), true),
+  close: d => confirmSheet("Close this position?", `${sym(d.symbol)} ${d.side} is closed at market price.`, "Close", () => cmd("close", {symbol: d.symbol, side: d.side}), true),
+  "s-edit": d => editStrategy(strat(d.id)),
+  "s-add": () => addStrategy(),
+  "s-new": d => newStrategy(d.kind),
+  preset: d => applyPreset(d.kind, +d.i),
+  "s-toggle": d => { const x = strat(d.id); cmd("strategy_set", {id: x.id, fields: {enabled: !x.enabled}}); },
+  "s-trade": d => {
+    const x = strat(d.id);
+    if (x.trade) return confirmSheet("Stop auto-trade for " + x.name + "?", "It stops placing orders and keeps tracking its signals. A position it already has stays open until you close it.", "Stop auto-trade",
+                                     () => cmd("strategy_set", {id: x.id, fields: {trade: false}}));
+    confirmSheet("Start auto-trade for " + x.name + "?", `It places ${orders()} on ${sym(x.symbol)} on each signal: ` + (isLad(x)
+                   ? `up to ${(100 * x.risk_pct).toFixed(0)}% of equity as margin per trade, at ${x.exchange_leverage}x, with up to ${x.ladder_adds} DCA order(s).` : x.size_mode === "auto"
+                   ? `${(100 * x.risk_pct).toFixed(1)}% of equity as margin, auto leverage up to ${x.exchange_leverage}x.`
+                   : `position size ${x.leverage}x equity at ${x.exchange_leverage}x leverage.`),
+                 "Start auto-trade", () => cmd("strategy_set", {id: x.id, fields: {trade: true}}), S.mode === "live");
+  },
+  "s-copy": d => openSheet(`<h3>Copy ${esc(strat(d.id).name)} to other pairs</h3><p>Same strategy, one copy per pair, each starting as signals only.</p>
+    <label class="f">Pairs<input type="text" id="cp" placeholder="ETH, SOL, XRP" autocapitalize="characters" autocomplete="off" spellcheck="false">
+    <span class="h">Coin names separated by commas. USDT perpetuals are assumed.</span></label>${acts("Copy")}`,
+    () => cmd("strategy_copy", {id: d.id, symbols: $("cp").value})),
+  "coin-rule": () => {
+    let h = `<h3>Strategy for pairs you switch on</h3><p>Switching a pair on copies this strategy to it, with its timeframe, size and long/short setting, and starts auto-trade. Pairs that are already on keep the strategy they have.</p>`;
+    for (const x of S.strategies) {
+      h += `<button class="pick" data-act="coin-rule-set" data-id="${esc(x.id)}"><b>${x.id === S.coin_rule ? "✓ " : ""}${esc(x.name)}</b><small>${esc(ruleLabel(x))} · ${x.long_only ? "long only" : "long &amp; short"} · ${esc(sizeText(x))}</small></button>`;
+    }
+    openSheet(h + `<div class="acts"><button data-act="cancel">Cancel</button><button data-act="s-add">Add strategy</button></div>`);
+  },
+  "coin-rule-set": d => cmd("coin_rule", {id: d.id}),
+  orders: d => ordersSheet(d.symbol, d.side),
+  plan: d => planSheet(d.symbol, d.side),
+  "of-open": d => orderSheet(d.sym, d.side),
+  "of-type": d => { OF.type = d.type; ofSync(); },
+  "of-pct": d => {
+    if (OF.reduce) { OF.all = +d.q === 100; $("of_amount").value = OF.all ? +OF.pos.notional.toFixed(2) : Math.floor(OF.pos.notional * d.q / 100); }
+    else $("of_amount").value = Math.floor(ofCap() * ofLev() * d.q / 100);
+    ofSync();
+  },
+  "pos-view": d => { posView = d.view; render(); },
+  "o-cancel": d => cmd("order_cancel", {symbol: d.symbol, id: d.id}, undefined, "Cancel failed: "),
+  coin: d => {
+    const r = (S.top || []).find(x => x.symbol === d.sym), rule = S.strategies.find(x => x.id === S.coin_rule);
+    if (!r) return;
+    if (!r.on) {
+      if (!rule) return toast("Add a strategy first: it is what a pair uses when you switch it on.", true);
+      return confirmSheet(`Auto-trade ${sym(r.symbol)}?`, `"${rule.name}" (${ruleLabel(rule)}) is copied to ${sym(r.symbol)} and places ${orders()} on each signal, ${rule.long_only ? "long only" : "long or short"}. Size: ${sizeText(rule)}.`,
+                          "Turn on", () => cmd("coin_on", {symbol: r.symbol}));
+    }
+    const own = S.strategies.find(x => x.name === r.rule), lad = own && isLad(own);
+    confirmSheet(`Stop auto-trade on ${sym(r.symbol)}?`, !r.side ? `No new positions on ${sym(r.symbol)}.`
+                 : lad ? `No new positions on ${sym(r.symbol)}. Its open ${r.side} (${n(r.notional, 0)} USDT) stays, with its TP and DCA orders, until it closes. To close it now, use Close under Positions.`
+                       : `No new positions on ${sym(r.symbol)}. Its open ${r.side} (${n(r.notional, 0)} USDT) stays open until you close it under Positions: the strategy will no longer close it.`,
+                 "Turn off", () => cmd("coin_off", {symbol: r.symbol}));
+  },
+  "s-reset": d => confirmSheet("Reset these stats?", "Its record of past signals is erased.", "Reset", () => cmd("strategy_reset_score", {id: d.id}), true),
+  "s-del": d => confirmSheet("Delete " + strat(d.id).name + "?", "A position it has stays open until you close it.", "Delete", () => cmd("strategy_delete", {id: d.id}), true),
+  "r-edit": () => editRules(),
+  "b-edit": () => editBank(),
+  "c-cancel": d => cmd("change_cancel", {id: d.id}),
+  logout: async () => { await post("api/logout"); loginShown = false; tick(); },
+  "logout-all": () => confirmSheet("Sign out every device?", "Every phone and browser, this one included, has to sign in again.", "Sign out all", () => cmd("logout_all")),
+};
+
+document.addEventListener("click", e => {
+  if (e.target === $("sheet")) return closeSheet();
+  const el = e.target.closest("[data-act]");
+  if (el && ACTIONS[el.dataset.act]) ACTIONS[el.dataset.act](el.dataset);
+});
+document.addEventListener("input", e => { if (e.target.dataset && e.target.dataset.k && !$("sheet").hidden) syncCalc(); });
+document.addEventListener("change", e => { if (e.target.id === "f_size_mode" || e.target.id === "f_floor_on" || e.target.id === "f_flip_on" || e.target.id === "f_tp_auto") syncForm(); if (e.target.classList && e.target.classList.contains("of")) ofSync(); });
+document.addEventListener("input", e => { if (e.target.classList && e.target.classList.contains("of")) { if (e.target.id === "of_amount" && OF) OF.all = false; ofSync(); } });
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape" && !$("sheet").hidden) return closeSheet();
+  if (e.key !== "Enter" || e.target.tagName !== "INPUT") return;
+  if (e.target.id === "pw") login(); else if (e.target.id === "np1" || e.target.id === "np2") setup(); else if (okFn) okFn();
+});
+tick();
+setInterval(tick, 5000);

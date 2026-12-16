@@ -1,0 +1,1 @@
+v2.23: a read-only review page (no password, on the bot's own computer only) and one-tap updates from Settings > Program version. Includes v2.22: WEEX close orders sent like the WEEX app (no reduce-only flag), Toobit removed.

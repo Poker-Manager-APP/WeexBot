@@ -1,0 +1,57 @@
+# Builds WeexBot.exe on a Windows machine at GitHub and attaches it to the run as a download.
+# A tag like v2.24 also publishes it as a release, with its SHA-256 file: the bot's "Check for update" reads that.
+name: Build Windows program
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the parts
+        run: pip install -r requirements.txt -r requirements-desktop.txt
+      - name: Run the checks on Windows
+        shell: pwsh
+        run: |
+          foreach ($t in "test_strategy","test_bot","test_control","test_dashboard","test_app","test_market","test_weex_calls","test_weex_bot","test_coins","test_signal_ladder","test_hand_orders","test_manual_plan","test_bot_off","test_reverse","test_tp_auto","test_refused","test_dca_one","test_advisor","test_update") {
+            python "tests/$t.py"
+            if ($LASTEXITCODE -ne 0) { throw "$t failed" }
+          }
+      - name: Build
+        run: pyinstaller --noconfirm --clean WeexBot.spec
+      - name: Start the built program and ask it for its page
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath dist\WeexBot.exe -ArgumentList "--quiet","--no-tray","--home","$env:RUNNER_TEMP\tb" -PassThru
+          Start-Sleep -Seconds 25
+          $r = Invoke-WebRequest http://127.0.0.1:8787/ -UseBasicParsing
+          if ($r.StatusCode -ne 200 -or $r.Content -notmatch "app.js") { throw "the program did not serve its page" }
+          Stop-Process -Id $p.Id -Force
+          Get-Content "$env:RUNNER_TEMP\tb\bot.log" -ErrorAction SilentlyContinue
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WeexBot
+          path: dist/WeexBot.exe
+      - name: Checksum
+        shell: pwsh
+        run: (Get-FileHash dist\WeexBot.exe -Algorithm SHA256).Hash.ToLower() + "  WeexBot.exe" | Out-File -Encoding ascii -NoNewline dist\WeexBot.exe.sha256
+      - name: Check the version number matches the tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $v = python -c "import tb; print(tb.__version__)"
+          if ("v$v" -ne "${{ github.ref_name }}") { throw "tb/__init__.py says $v but the tag is ${{ github.ref_name }}" }
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" dist\WeexBot.exe dist\WeexBot.exe.sha256 --title "${{ github.ref_name }}" --notes-file RELEASE_NOTES.md

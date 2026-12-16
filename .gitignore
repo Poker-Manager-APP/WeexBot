@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+build/
+dist/
+.build-venv/
+.env
+local.json
+vault.bin
+state_*.json
+bot.log
