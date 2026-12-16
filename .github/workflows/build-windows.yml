@@ -48,12 +48,13 @@ jobs:
         run: (Get-FileHash dist\WeexBot.exe -Algorithm SHA256).Hash.ToLower() + "  WeexBot.exe" | Out-File -Encoding ascii -NoNewline dist\WeexBot.exe.sha256
       - name: A real one-tap update, end to end
         shell: pwsh
+        env:
+          WEEXBOT_UPDATE_API: http://127.0.0.1:8790
         run: |
           $app = "$env:RUNNER_TEMP\app"; $uh = "$env:RUNNER_TEMP\uhome"
           New-Item -ItemType Directory -Force $app, $uh | Out-Null
           Copy-Item dist\WeexBot.exe "$app\WeexBot.exe"
           $srv = Start-Process python -ArgumentList "tests/fake_release.py", "dist\WeexBot.exe", "8790" -PassThru
-          $env:WEEXBOT_UPDATE_API = "http://127.0.0.1:8790"
           $p = Start-Process "$app\WeexBot.exe" -ArgumentList "--quiet", "--no-tray", "--home", $uh -PassThru
           Start-Sleep -Seconds 20
           $s = New-Object Microsoft.PowerShell.Commands.WebRequestSession
