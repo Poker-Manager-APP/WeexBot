@@ -117,6 +117,9 @@ def _weex_client(api_key="", secret="", passphrase=""):
     return ccxt.weex(cfg)
 
 
+SPLIT_SYMBOLS = {"1000PEPE/USDT:USDT"}       # pairs whose orders are split under WEEX's max order size (10,000,000 for 1000PEPE)
+
+
 class WeexExchange:
     NAME, CAN_BANK = "WEEX", False
     ORDER_OPTIONS = ORDER_OPTIONS["weex"]
@@ -139,6 +142,68 @@ class WeexExchange:
 
     def _qty(self, symbol, contracts):
         return float(self.x.amount_to_precision(symbol, round(contracts * self._step(symbol), 12)))
+
+    def _cap(self, symbol, kind):
+        """WEEX's largest quantity for one order on this pair (a market order may have a lower one), for the pairs in
+        SPLIT_SYMBOLS. None elsewhere: there every order goes out whole, as before."""
+        if symbol not in SPLIT_SYMBOLS:
+            return None
+        m = self.x.market(symbol)
+        info = m.get("info") or {}
+        caps = [((m.get("limits") or {}).get("amount") or {}).get("max"), info.get("maxOrderSize")]
+        if kind == "market":
+            caps.append(info.get("marketOpenLimitSize"))
+        vals = []
+        for c in caps:
+            try:
+                if c not in (None, "") and float(c) > 0:
+                    vals.append(float(c))
+            except (TypeError, ValueError):
+                pass
+        return min(vals) if vals else 10_000_000.0
+
+    def _parts(self, symbol, qty, kind):
+        """`qty` cut into equal parts under the max order size (1% under it), each on the quantity step; the last takes the rest."""
+        cap = self._cap(symbol, kind)
+        if not cap or qty <= cap * 0.99:
+            return [qty]
+        step = self._step(symbol)
+        n = math.ceil(qty / (cap * 0.99))
+        each = math.floor(qty / n / step + 1e-9) * step
+        parts = [float(self.x.amount_to_precision(symbol, each))] * (n - 1)
+        parts.append(float(self.x.amount_to_precision(symbol, round(qty - sum(parts), 12))))
+        return [q for q in parts if q > 0]
+
+    def _send(self, symbol, kind, side, qty, price, params):
+        """One order, or several when it is over the max order size. Returns the first answer with every part's id in "ids".
+        If a later part is refused, the resting parts already placed are cancelled (market parts have filled) and the
+        refusal is raised, saying how many parts went through."""
+        parts = self._parts(symbol, qty, kind)
+        if len(parts) == 1:
+            return self.x.create_order(symbol, kind, side, qty, price, dict(params))
+        done = []
+        for i, q in enumerate(parts):
+            try:
+                done.append(self.x.create_order(symbol, kind, side, q, price, dict(params)))
+            except Exception as e:
+                if kind == "limit":
+                    for o in done:
+                        try:
+                            self.x.cancel_order(str(o.get("id")), symbol)
+                        except Exception:
+                            pass
+                note = (f" [order split in {len(parts)} parts under the max order size; part {i + 1} refused"
+                        + (", the parts placed before it were cancelled]" if kind == "limit"
+                           else f", {i} part(s) placed before it]" if "triggerPrice" in params else f", {i} part(s) filled before it]"))
+                try:
+                    e.args = ((str(e.args[0]) if e.args else str(e)) + note,) + tuple(e.args[1:])
+                except Exception:
+                    pass
+                raise
+        first = dict(done[0] or {})
+        first["ids"] = [str(o.get("id")) for o in done if o and o.get("id")]
+        first["parts"] = len(done)
+        return first
 
     # ---- reads
     def snapshot(self):
@@ -231,7 +296,7 @@ class WeexExchange:
         if stop_pct and stop_pct > 0:
             stop = px * (1 - stop_pct) if side == "long" else px * (1 + stop_pct)
             params["stopLoss"] = {"triggerPrice": float(self.x.price_to_precision(symbol, stop))}
-        return self.x.create_order(symbol, "market", "buy" if side == "long" else "sell", qty, None, params)
+        return self._send(symbol, "market", "buy" if side == "long" else "sell", qty, None, params)
 
     def reduce_position(self, pos, contracts):
         self._guard()
@@ -248,8 +313,8 @@ class WeexExchange:
         low = float(((self.x.market(symbol).get("limits") or {}).get("amount") or {}).get("min") or 0)
         if contracts <= 0 or contracts * step < low - 1e-12:
             raise ValueError(f"below the min. order size for {_pair(symbol)}: {usdt:.2f} USDT")
-        return self.x.create_order(symbol, "limit", "buy" if side == "long" else "sell", self._qty(symbol, contracts),
-                                   float(self.x.price_to_precision(symbol, price)), {})
+        return self._send(symbol, "limit", "buy" if side == "long" else "sell", self._qty(symbol, contracts),
+                          float(self.x.price_to_precision(symbol, price)), {})
 
     def place_order(self, symbol, side, usdt, kind="market", price=None, trigger=None, tif="GTC", reduce=False, tp=None, sl=None,
                     post_only=False, max_contracts=None):
@@ -270,8 +335,8 @@ class WeexExchange:
         if reduce:                                            # a close order, as the WEEX app sends it: the position side, no reduce-only flag
             params.pop("reduceOnly", None)
             params["positionSide"] = "LONG" if side == "long" else "SHORT"
-        return self.x.create_order(symbol, "limit" if kind == "limit" else "market", _order_side(side, reduce), self._qty(symbol, contracts),
-                                   float(self.x.price_to_precision(symbol, price)) if kind == "limit" else None, params)
+        return self._send(symbol, "limit" if kind == "limit" else "market", _order_side(side, reduce), self._qty(symbol, contracts),
+                          float(self.x.price_to_precision(symbol, price)) if kind == "limit" else None, params)
 
     def cancel_order(self, symbol, order_id, algo=False):
         """WEEX keeps trigger and stop orders on a list of their own; those are cancelled with algo=True."""
@@ -318,7 +383,7 @@ class WeexExchange:
     def _close(self, pos, kind, qty, price=None):
         side, ps = ("sell", "LONG") if pos.side == "long" else ("buy", "SHORT")
         try:
-            return self.x.create_order(pos.symbol, kind, side, qty, price, {"positionSide": ps})
+            return self._send(pos.symbol, kind, side, qty, price, {"positionSide": ps})
         except Exception as e:                                # say exactly what was sent, so a refusal can be traced
             try:
                 last = self.peek_price(pos.symbol)

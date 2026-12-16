@@ -1418,6 +1418,7 @@ class Bot:
             r = self.ex.set_take_profit(p, want)
             if lad is not None:
                 lad["tp_id"] = self._own(lad, r)
+                lad["tp_ids"] = [str(i) for i in (r or {}).get("ids") or []] if isinstance(r, dict) and (r or {}).get("ids") else ([lad["tp_id"]] if lad["tp_id"] else [])
             return None
         except ReadOnly:
             raise
@@ -1430,7 +1431,7 @@ class Bot:
         oid = str((r or {}).get("id") or "") if isinstance(r, dict) else ""
         lad.setdefault("ids", [])
         if oid:
-            lad["ids"].append(oid)
+            lad["ids"] += [str(i) for i in r.get("ids") or [oid]]  # an order sent in parts (over the max order size): every part
         else:
             lad["ids_partial"] = True                         # its own orders are then also recognised by price
         return oid or None
@@ -1473,7 +1474,7 @@ class Bot:
                 left = set()
             if left:
                 raise RuntimeError(f"{self.exn} did not cancel {len(left)} of the ladder's own orders on {_pair(sym)}; trying again at the next check")
-        lad["ids"], lad["tp_id"] = [], None
+        lad["ids"], lad["tp_id"], lad["tp_ids"] = [], None, []
         lad.pop("ids_partial", None)
 
     def _sl_gap(self, s, lad, p, want, tp_err, missing, dca_err, now):
@@ -1751,9 +1752,9 @@ class Bot:
                 again = [q for q in self.ex.snapshot().positions if q.symbol == sym and q.side == side]
             except Exception:
                 again = None
-            tp_id = lad.get("tp_id")
+            tp_ids = set(lad.get("tp_ids") or ([lad["tp_id"]] if lad.get("tp_id") else []))
             try:
-                tp_rests = bool(tp_id) and tp_id in {str(o.get("id") or "") for o in self.ex.open_orders([sym])}
+                tp_rests = bool(tp_ids & {str(o.get("id") or "") for o in self.ex.open_orders([sym])})
             except Exception:
                 tp_rests = False
             if again or again is None or tp_rests:              # back, unreadable, or its TP order still waits: not closed, or not sure yet
@@ -3074,8 +3075,8 @@ class Bot:
         lad = own[2].get("lad") if own and own[0] == "ladder" else None
         closing = bool(pos) and row["side"] == ("sell" if pos[0].side == "long" else "buy")
         if lad is not None and closing and row.get("price"):
-            tid = lad.get("tp_id")
-            if (str(row.get("id") or "") == tid) if ("ids" in lad and tid) else abs(row["price"] / lad["tp"] - 1) < 1e-6:
+            tid = set(lad.get("tp_ids") or ([lad["tp_id"]] if lad.get("tp_id") else []))
+            if (str(row.get("id") or "") in tid) if ("ids" in lad and tid) else abs(row["price"] / lad["tp"] - 1) < 1e-6:
                 raise ValueError(f"that is the strategy's own TP order on {_pair(sym)}; the strategy keeps it in place. To exit the position, use Close.")
         if lad is not None and "tpf" in lad and not closing and row.get("price"):
             filled = self._sl_filled(lad, pos[0].contracts * pos[0].contract_size * pos[0].entry)
@@ -3242,12 +3243,12 @@ class Bot:
                 own = self._owner(p.symbol, p.side)
                 ladders[p.symbol] = bool(own and own[0] == "ladder")
                 lad = (own[2].get("lad") or {}) if ladders[p.symbol] else {}
-                own_tp[p.symbol] = (lad.get("tp_id"), lad.get("tp"), "ids" in lad)
+                own_tp[p.symbol] = (set(lad.get("tp_ids") or ([lad["tp_id"]] if lad.get("tp_id") else [])), lad.get("tp"), "ids" in lad)
             closing = o["side"] == ("sell" if p.side == "long" else "buy")
             role = ("target" if o["price"] else "stop") if closing else ("re-entry" if ladders[p.symbol] else "add")
             if ladders[p.symbol] and role == "target":            # the ladder's own TP, or a close order you placed yourself
                 tid, tpx, known = own_tp[p.symbol]
-                mine_tp = (str(o.get("id") or "") == tid) if (known and tid) else bool(tpx and abs(o["price"] / tpx - 1) < 1e-6)
+                mine_tp = (str(o.get("id") or "") in tid) if (known and tid) else bool(tpx and abs(o["price"] / tpx - 1) < 1e-6)
                 role = "target" if mine_tp else "close"
             can = bool(o.get("id")) and not (ladders[p.symbol] and role == "target")     # a ladder keeps its own target in place
             by.setdefault((p.symbol, p.side), []).append({**o, "role": role, "can_cancel": can})

@@ -1,1 +1,1 @@
-v2.30: The bot cancels only the orders it placed. Your close orders on a position it manages stay when it moves its TP and DCA orders, and the app takes a limit close on such a position. A position WEEX leaves out of one answer is checked again before the trade is treated as over. Backtests start from your equity.
+v2.31: On 1000PEPE, orders over WEEX's max order size (10,000,000) are sent in parts under it: TP, market closes, DCA orders and your own orders. Other pairs are unchanged. Includes v2.30 (the bot cancels only its own orders).

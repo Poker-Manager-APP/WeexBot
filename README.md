@@ -1,4 +1,4 @@
-# Trading bot v2.30 (WEEX)
+# Trading bot v2.31 (WEEX)
 
 A trading bot that runs on your own computer and a control app you open on your phone or desktop.
 
@@ -11,6 +11,7 @@ A trading bot that runs on your own computer and a control app you open on your 
 - **Top 10 coins by volume** with an On/Off button each, and fast (5-minute) settings on every signal strategy. See section 4.
 - **Signal ladder** (new in v2.6): enters long or short when the fast signals agree, with the TP and the next DCA order resting on the exchange as limit orders, sized by each coin's volatility. See section 4.
 - **Review page** (new in v2.6): one read-only address with everything the bot has done, for a second pair of eyes. See section 8b.
+- **New in v2.31**: on **1000PEPE**, an order over WEEX's max order size (10,000,000) goes out in equal parts under it: the TP, closes at market (TP reached, max holding time, max loss, Close), DCA orders, and your own orders from the app. A 17,740,600 TP is sent as 2 x 8,870,300. The bot keeps every part as its own. If WEEX refuses a later part of a limit order, the parts already placed are cancelled and the alert says so. Other pairs are not split.
 - **New in v2.30**: the bot cancels only the orders it placed itself. A close order you put on a position the bot manages (a signal ladder, range reversal, or Manual + DCA), in the app or on WEEX, stays when the bot moves its TP and DCA orders after a fill or after your own add. The app now takes a limit close on such a position, shows it as your Close order (you can cancel it), and keeps the bot's own TP as the one you cannot. When WEEX leaves a position out of one answer, the bot looks again before it treats the trade as over (before, one such answer ended the trade and cancelled every order on the pair). Backtests start from your equity now.
 - **New in v2.29**: Backtest fixes and a what-if. The buy-pressure filter is left out of a backtest (there is no history of it to replay; before, a strategy with it on made no trades at all), and the result says so. A strategy that could not trade says why. A signal ladder's backtest sheet has a button to run the same 30 days with fixed % instead of units, or the other way round, without changing the strategy.
 - **New in v2.28**: the signal ladder and range reversal can set the **TP and the DCA step as a fixed %** instead of units: Edit > "Set TP and DCA as a fixed %" On, then TP % (default 0.75%) and DCA step % (default 1%: DCA orders 1%, 2%, 3%, 4% from the first entry). Off by default. A trade already open when you switch keeps its TP and DCA orders; the next trade uses the new numbers. With it on, "TP follows the day's volatility" is ignored.
@@ -679,6 +680,7 @@ python tests/test_grid.py         the grid: orders on every step, fills, long/sh
 python tests/test_range_tools.py  range filter, max loss per trade, range reversal, Open long / Open short on Advisor alerts
 python tests/test_extras.py       daily report, alert buttons, the app's address, backtest
 python tests/test_own_orders.py   the bot cancels only its own orders; a position missing from one answer
+python tests/test_split.py        1000PEPE orders over WEEX's max order size go out in parts
 python tests/test_market.py       the market picture, against Coinalyze's documented answers
 ```
 
