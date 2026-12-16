@@ -293,8 +293,9 @@ const FLOOR_FIELDS = ["floor_arm_multiple", "floor_trail_pct", "floor_cooldown_h
 
 function syncForm() {
   const m = $("f_size_mode"), show = (k, on) => { const el = $("sheetbox").querySelector(`[data-f="${k}"]`); if (el) el.hidden = !on; };
-  const ta = $("f_tp_auto");                         // the slow-day TP shows only while the TP follows volatility
-  if (ta) show("vol_target_min", ta.checked);
+  const ta = $("f_tp_auto"), fx = $("f_fixed_pct");  // fixed %: TP % and DCA step %; else units, the slow-day TP only while the TP follows volatility
+  if (fx) { for (const k of ["tp_pct", "dca_pct"]) show(k, fx.checked); for (const k of ["vol_target", "vol_step", "tp_auto"]) show(k, !fx.checked); }
+  if (ta) show("vol_target_min", ta.checked && !(fx && fx.checked));
   const ga = $("f_grid_auto");                       // auto range: hours back; set by hand: lowest and highest price
   if (ga) { show("grid_hours", ga.checked); show("grid_low", !ga.checked); show("grid_high", !ga.checked); }
   const rv = $("f_flip_on");                         // the min. profit shows only while reversing is on
@@ -559,21 +560,23 @@ function strategyCards(s) {
       if (x.plan && !g) info += `<br>Next grid: ${px(x.plan.lo)} to ${px(x.plan.hi)} · ${x.plan.L}x · ${n(x.plan.per, 0)} USDT an order`;
       if (x.block) info += `<br><span class="bad"><b>Not trading.</b> ${esc(x.block)}</span>`;
     } else if (SLAD.includes(x.kind)) {
-      const l = x.lad, fs = x.fastsig, lo = v => (100 * Math.max(0.002, v)).toFixed(2) + "%", word = d => d > 0 ? "long" : "short";
+      const l = x.lad, fs = x.fastsig, lo = v => (100 * v).toFixed(2) + "%", word = d => d > 0 ? "long" : "short";
       const tu = x.tpu, day = tu ? (tu.ratio <= 0.5 ? "a slow day" : tu.ratio >= 1.5 ? "a volatile day" : "between slow and volatile") : "";
-      const tpNote = x.tp_auto ? (tu ? ` (${tu.units} of ${x.vol_target} units: ${esc(sym(x.symbol))} is moving ${tu.ratio.toFixed(2)}x its usual, ${day})`
+      const tpNote = x.fixed_pct ? " (fixed %)" : x.tp_auto ? (tu ? ` (${tu.units} of ${x.vol_target} units: ${esc(sym(x.symbol))} is moving ${tu.ratio.toFixed(2)}x its usual, ${day})`
                                      : ` (${x.vol_target} units: no volatility reading yet)`) : "";
       if (l) {
         const all = (l.sizes || []).length || x.ladder_adds + 1, byHand = (l.tags || []).filter(t => t).length;
         info = `<b>${l.dir > 0 ? "Long" : "Short"} open${l.live ? "" : " (signals only, no orders)"}</b> · ${l.rungs}/${all} orders filled${byHand ? " (" + byHand + " manual)" : ""} · Avg. entry price ${px(l.avg)} · ${l.L}x`
              + `<br>TP <b>${px(l.tp)}</b>${tpNote}` + (l.rungs < all ? ` · next DCA order ${px(l.levels[l.rungs - 1])}` : " · no DCA orders left") + (l.L > 1 ? ` · Liq. price ${px(l.liq)}` : "");
+        if (!!l.fixed !== !!x.fixed_pct || (x.fixed_pct && (Math.abs(l.tpf - x.tp_pct) > 1e-9 || Math.abs(l.stepf - x.dca_pct) > 1e-9)))
+          info += `<br>This trade keeps the TP and DCA step it opened with (${lo(l.tpf)} / ${lo(l.stepf)}). The next trade uses ${x.fixed_pct ? `TP ${lo(x.tp_pct)} / DCA step ${lo(x.dca_pct)}` : "units"}.`;
         if (l.live && x.dca_one !== false && all - l.rungs > 1) info += `<br>One DCA order at a time: the next one is on ${esc(EXN())}, the other ${all - l.rungs - 1} ${all - l.rungs - 1 > 1 ? "are" : "is"} placed as each one fills.`;
         if (l.tp_missing) info += `<br><span class="bad"><b>The TP order is not on ${esc(EXN())}.</b> It was refused: ${esc(l.tp_missing.why || "")}. The bot closes this trade at market price when the price reaches ${px(l.tp)}, while it is running, and tries the order again every 2 minutes.</span>`;
         if ((l.dca_missing || []).length) info += `<br><span class="bad"><b>DCA order ${l.dca_missing.join(", ")} is not on ${esc(EXN())}.</b> The bot tries again every 2 minutes.</span>`;
       } else if (fs) {
         info = (x.kind === "range_reversal" ? `Range reversal: <b>${fs.up} up · ${fs.down} down</b> of 3 · opens when all 3 agree`
                                              : `Signals: <b>${fs.up} up · ${fs.down} down</b> of 7 · opens at ${x.fast_agree}${x.long_only ? " up" : ""}`)
-             + (x.plan ? `<br>Next trade: TP ${lo(x.plan.tpf)}${tpNote} · DCA step ${lo(x.vol_step * fs.unit)} · ${x.plan.L}x${x.plan.L < x.plan.L_set ? " (lowered from " + x.plan.L_set + "x for this pair)" : ""} · ${n(x.plan.entry, 0)} USDT per order` : "");
+             + (x.plan ? `<br>Next trade: TP ${lo(x.plan.tpf)}${tpNote} · DCA step ${lo(x.plan.stepf)} · ${x.plan.L}x${x.plan.L < x.plan.L_set ? " (lowered from " + x.plan.L_set + "x for this pair)" : ""} · ${n(x.plan.entry, 0)} USDT per order` : "");
         if (x.wait) info += `<br>No new ${word(x.wait.dir)} until ${tm(x.wait.until)}. A ${word(-x.wait.dir)} can open right away.`;
         if (x.rangef) info += `<br>Range filter: <b>no ${word(x.rangef.dir)}</b> while the price is at ${(100 * x.rangef.at).toFixed(0)}% of its 24 h range (${x.rangef.dir > 0 ? "top" : "bottom"} ${(100 * x.range_filter).toFixed(0)}% is off limits).`;
       } else info = "Loading market data.";
@@ -1266,7 +1269,7 @@ document.addEventListener("click", e => {
   if (el && ACTIONS[el.dataset.act]) ACTIONS[el.dataset.act](el.dataset);
 });
 document.addEventListener("input", e => { if (e.target.dataset && e.target.dataset.k && !$("sheet").hidden) syncCalc(); });
-document.addEventListener("change", e => { if (e.target.id === "f_size_mode" || e.target.id === "f_floor_on" || e.target.id === "f_flip_on" || e.target.id === "f_tp_auto" || e.target.id === "f_grid_auto") syncForm(); if (e.target.classList && e.target.classList.contains("of")) ofSync(); });
+document.addEventListener("change", e => { if (e.target.id === "f_size_mode" || e.target.id === "f_floor_on" || e.target.id === "f_flip_on" || e.target.id === "f_tp_auto" || e.target.id === "f_grid_auto" || e.target.id === "f_fixed_pct") syncForm(); if (e.target.classList && e.target.classList.contains("of")) ofSync(); });
 document.addEventListener("input", e => { if (e.target.classList && e.target.classList.contains("of")) { if (e.target.id === "of_amount" && OF) OF.all = false; ofSync(); } });
 document.addEventListener("keydown", e => {
   if (e.key === "Escape" && !$("sheet").hidden) return closeSheet();

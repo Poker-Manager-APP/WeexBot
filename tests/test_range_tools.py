@@ -117,5 +117,39 @@ cmd(bot, "advisor_on")
 step(bot, feed, 60000.0)
 check("an old-style notifier without buttons still gets the message", any(k == "signal" for k, m in alerts))
 
+# ---- 5. TP and DCA step as a fixed %
+check("the fixed-% settings have plain explanations", all(len(core.FIELD_INFO[k][2]) > 40 for k in ("fixed_pct", "tp_pct", "dca_pct"))
+      and core.STRATEGY["fixed_pct"] is False and core.STRATEGY["tp_pct"] == 0.0075 and core.STRATEGY["dca_pct"] == 0.01)
+FX = {**LADDER, "fixed_pct": True, "tp_pct": 0.0075, "dca_pct": 0.01, "dca_one": True, "tp_auto": True}
+bot, ex, feed, alerts, sig = make([FX], votes=(6, 0))
+step(bot, feed, 60000.0)
+step(bot, feed)
+o = sorted(ex.open_orders([BTC]), key=lambda x: x["price"])
+lad = list(bot.st["strat"].values())[0]["lad"]
+check("TP 0.75% above the entry, the DCA order 1% below it, whatever the pair's units say", pos(ex) and len(o) == 2
+      and abs(o[1]["price"] / pos(ex).entry - 1.0075) < 1e-6 and abs(o[0]["price"] / lad["p0"] - 0.99) < 1e-9 and lad["fixed"], str(o))
+check("the next DCA orders are 2%, 3%, 4% from the first entry", [round(x / lad["p0"], 6) for x in lad["levels"]] == [0.99, 0.98, 0.97, 0.96], str(lad["levels"]))
+step(bot, feed, 59350.0)
+step(bot, feed)
+p = pos(ex)
+tp = [x for x in ex.open_orders([BTC]) if x.get("reduce")]
+check("after the DCA fill the TP is 0.75% above the new avg. entry price", p and tp and abs(tp[0]["price"] / p.entry - 1.0075) < 1e-4, f"{tp} {p and p.entry}")
+check("the TP that follows the day's volatility is ignored while the % is fixed", abs(lad["tpf"] - 0.0075) < 1e-12)
+bot, ex, feed, alerts, sig = make([{**LADDER, "dca_one": True}], votes=(6, 0))
+step(bot, feed, 60000.0)
+step(bot, feed)
+sid = bot.S["strategies"][0]["id"]
+before = sorted((x["price"] for x in ex.open_orders([BTC])))
+r = cmd(bot, "strategy_set", id=sid, fields={"fixed_pct": True, "tp_pct": 0.008, "dca_pct": 0.01})
+step(bot, feed)
+lad = list(bot.st["strat"].values())[0].get("lad")
+check("switched on while a trade is open: that trade keeps its orders and its numbers, nothing is released, stats kept", r["ok"] and lad and not lad.get("fixed")
+      and sorted(x["price"] for x in ex.open_orders([BTC])) == before and "start over" not in r["msg"] and "released" not in r["msg"], r["msg"])
+check("the app says what changed", "Set TP and DCA as a fixed %: On" in r["msg"] and "TP %: 0.8%" in r["msg"], r["msg"])
+r = cmd(bot, "strategy_set", id=sid, fields={"tp_pct": 0.5})
+check("a TP % above 20% is refused", not r["ok"] and "0.1% to 20%" in r["msg"], r["msg"])
+pl = bot._sl_plan({**bot.S["strategies"][0]}, 60000.0, 0.0015, 1000.0)
+check("the next trade's plan uses the fixed %", abs(pl["tpf"] - 0.008) < 1e-12 and abs(pl["stepf"] - 0.01) < 1e-12)
+
 print("\nALL PASS" if ok else "\nSOME FAILED")
 sys.exit(0 if ok else 1)

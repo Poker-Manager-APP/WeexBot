@@ -41,6 +41,7 @@ STRATEGY = {"id": "", "name": "BTC trend", "enabled": True, "trade": True, "symb
             "flip_on": False, "flip_min_usdt": 10.0,
             "dca_one": True,                                    # only the next DCA order rests on the exchange; the one after it goes out when that fills
             "tp_auto": False, "vol_target_min": 1.0,
+            "fixed_pct": False, "tp_pct": 0.0075, "dca_pct": 0.01,  # on: TP and DCA step as a fixed % of price instead of units
             "range_filter": 0.0,                                # no long in the top this-share of the 24 h range, no short in the bottom
             "max_loss_pct": 0.0,                                # close a trade once its loss after fees reaches this share of its margin budget
             "rr_zone": 0.2, "rr_rsi": 35.0,                     # range reversal: how near the bottom / top of the day, and the RSI level
@@ -130,7 +131,7 @@ KIND_INFO = {
                "leverage_note": "Balanced ladder by leverage (liquidated in 2014-22 · average 2014-22 / 2023-24 / 2025-26): 3x 0% · +0.7 / +1.7 / +2.1%.  "
                                 "5x 2% · +0.2 / +2.1 / +3.4%.  10x 7% · 0.0 / +3.3 / +6.9%.  20x 16% · -0.9 / +9.5 / +0.9%."},
     "signal_ladder": {"label": "Signal ladder (DCA, long or short)",
-                      "fields": ["fast_agree", "vol_target", "tp_auto", "vol_target_min", "vol_step", "ladder_adds", "ladder_mult", "dca_one", "ladder_hours", "same_dir_wait", "flip_on", "flip_min_usdt",
+                      "fields": ["fast_agree", "fixed_pct", "tp_pct", "dca_pct", "vol_target", "tp_auto", "vol_target_min", "vol_step", "ladder_adds", "ladder_mult", "dca_one", "ladder_hours", "same_dir_wait", "flip_on", "flip_min_usdt",
                                  "range_filter", "max_loss_pct"],
                       "common": ["name", "symbol", "risk_pct", "exchange_leverage", "long_only", "min_buy_pct", "flow_window"],
                       "about": "Watches seven fast signals (EMA trend on 5m, 15m and 1h; MACD, breakout, RSI and BOLL on 15m). "
@@ -168,7 +169,7 @@ KIND_INFO = {
                                 "ladder_hours": ["Max holding time", "Hours. A trade still open after this is closed at market price. 720 = 30 days"],
                                 "long_only": ["Long only", "on = it only opens longs. Off = it also opens shorts when the signals point down"]}},
     "range_reversal": {"label": "Range reversal (buy low, sell high in a range)",
-                       "fields": ["rr_zone", "rr_rsi", "vol_target", "tp_auto", "vol_target_min", "vol_step", "ladder_adds", "ladder_mult", "dca_one", "ladder_hours",
+                       "fields": ["rr_zone", "rr_rsi", "fixed_pct", "tp_pct", "dca_pct", "vol_target", "tp_auto", "vol_target_min", "vol_step", "ladder_adds", "ladder_mult", "dca_one", "ladder_hours",
                                   "same_dir_wait", "flip_on", "flip_min_usdt", "max_loss_pct"],
                        "common": ["name", "symbol", "risk_pct", "exchange_leverage", "long_only", "min_buy_pct", "flow_window"],
                        "about": "For a market moving sideways. Opens a long when three things agree: the price is near the bottom of its last 24 hours, "
@@ -290,6 +291,12 @@ FIELD_INFO = {                                       # label, type, and one plai
     "flip_on": ("Reverse when the signals turn", "bool", "on = when the signals turn the other way and the open trade is in profit, the bot closes it "
                                                          "at market price and opens the other side with the first order's amount"),
     "flip_min_usdt": ("Min. profit to reverse (USDT)", "num", "The trade's profit after fees must be above this. Fees counted: what was paid to open it and the taker fee to close it"),
+    "fixed_pct": ("Set TP and DCA as a fixed %", "bool", "on = the TP and the DCA step are a fixed % of the price, the same on every coin and every day. "
+                                                       "off = they are set in units (the pair's usual 15-minute move), so they are wider on a volatile coin and narrower on a calm one"),
+    "tp_pct": ("TP %", "pct", "How far the price must move in your favor from the avg. entry price to close with profit. 0.75 = 0.75%. "
+                              "Each DCA fill lowers (long) or raises (short) the avg. entry price, and the TP moves with it"),
+    "dca_pct": ("DCA step %", "pct", "How far the price must move against you before each DCA order fills, counted from the first entry price. "
+                                     "1 = DCA orders 1%, 2%, 3%, 4% away from it"),
     "vol_target": ("Take profit (TP)", "num", "How far the price must move in your favor to close with profit, counted in the pair's usual 15-minute moves. "
                                              "4 = four such moves. The strategy's card shows it as a %"),
     "tp_auto": ("TP follows the day's volatility", "bool", "on = a smaller TP on a slow day, so trades close sooner, and the full TP above on a volatile day"),
@@ -312,7 +319,8 @@ FIELD_INFO = {                                       # label, type, and one plai
 CANDLE_KINDS = strat.SIGNALS + ("confluence",)
 SLAD = ("signal_ladder", "range_reversal")            # run by the signal ladder engine: one trade at a time, TP and DCA orders
 LADDERS = ("ladder",) + SLAD + ("grid",)              # sized as money for a whole trade (or grid) x leverage, not as x the account
-NO_RESET = {"name", "enabled", "trade", "leverage", "exchange_leverage", "outage_stop_pct", "refresh_seconds", "cooldown_minutes", "same_dir_wait", "flip_on", "flip_min_usdt", "tp_auto", "vol_target_min", "dca_one", "range_filter", "max_loss_pct"}
+NO_RESET = {"name", "enabled", "trade", "leverage", "exchange_leverage", "outage_stop_pct", "refresh_seconds", "cooldown_minutes", "same_dir_wait", "flip_on", "flip_min_usdt", "tp_auto", "vol_target_min", "dca_one", "range_filter", "max_loss_pct",
+            "fixed_pct", "tp_pct", "dca_pct"}         # a trade already open keeps its TP and DCA orders; the next one uses the new numbers
 DEFAULTS = {
     "mode": "paper",                     # paper | dry_run | live
     "poll_seconds": 30,
@@ -488,6 +496,8 @@ def validate_settings(S):
                 problems.append(f"{n}: the cooldown for the same side is 0 to 10080 minutes")
             if s["flip_min_usdt"] < 0:
                 problems.append(f"{n}: the min. profit to reverse cannot be below 0")
+            if s["fixed_pct"] and not (0.001 <= s["tp_pct"] <= 0.2 and 0.001 <= s["dca_pct"] <= 0.2):
+                problems.append(f"{n}: the TP % and the DCA step % are 0.1% to 20%")
             if s["tp_auto"] and not 0.25 <= s["vol_target_min"] <= s["vol_target"]:
                 problems.append(f"{n}: the TP on a slow day is 0.25 units or more, and not above the TP itself")
             if not (3 <= s["fast_agree"] <= 7 and 0.5 <= s["vol_target"] <= 40 and 0.5 <= s["vol_step"] <= 40):
@@ -1528,7 +1538,7 @@ class Bot:
         A slow day (VOL_SLOW x the usual or less) gives the strategy's slow-day TP, a volatile day (VOL_BUSY x or more) its
         full TP, and in between a straight line, in steps of a quarter unit."""
         hi = float(s["vol_target"])
-        if not s.get("tp_auto"):
+        if not s.get("tp_auto") or s.get("fixed_pct"):
             return hi, None
         lo = min(float(s["vol_target_min"]), hi)
         v = self._vol_day(sym, now)
@@ -1537,12 +1547,20 @@ class Bot:
         f = min(1.0, max(0.0, (v["ratio"] - VOL_SLOW) / (VOL_BUSY - VOL_SLOW)))
         return max(lo, min(hi, round((lo + (hi - lo) * f) * 4) / 4)), v
 
+    @staticmethod
+    def _dists(s, unit, units=None):
+        """The TP distance and the DCA step, as fractions of price: the strategy's fixed % when it has them on, else its
+        units times the pair's usual 15-minute move (never under 0.2%)."""
+        if s.get("fixed_pct"):
+            return float(s["tp_pct"]), float(s["dca_pct"])
+        return max(0.002, (s["vol_target"] if units is None else units) * unit), max(0.002, s["vol_step"] * unit)
+
     def _sl_plan(self, s, px, unit, equity, units=None):
         """What a ladder started now would look like: distances, the leverage it may use, entry sizes, and whether the
         exchange accepts orders that small. `why` is None when it can trade. `units` is the TP distance when it is not the
         strategy's own number (a TP that follows the day's volatility)."""
         adds, L_set = int(s["ladder_adds"]), int(s["exchange_leverage"])
-        tpf, stepf = max(0.002, (s["vol_target"] if units is None else units) * unit), max(0.002, s["vol_step"] * unit)
+        tpf, stepf = self._dists(s, unit, units)
         w = [s["ladder_mult"] ** k for k in range(adds + 1)]
         L = self._sl_leverage(L_set, stepf, w)
         budget = s["risk_pct"] * equity
@@ -1636,6 +1654,7 @@ class Bot:
                 st["pending"][sym], sent, ss["block"] = now + 20, True, None
             lad = {"t0": now, "dir": d, "rungs": 1, "last": px, "qty": sizes[0] / px, "spent": sizes[0], "cost": sizes[0] * (1 + self.cost_side),
                    "budget": budget, "L": L, "sizes": sizes, "levels": levels, "tpf": tpf, "stepf": stepf, "unit": fs["unit"], "tpu": units,
+                   "fixed": bool(s.get("fixed_pct")),
                    "votes": en["votes"], "p0": px, "signals": en["rows"], "live": not watch,
                    "fills": [{"t": now, "price": px, "usdt": sizes[0]}]}
             self._sl_levels(lad)
@@ -1652,7 +1671,7 @@ class Bot:
             ss.update(lad=None, target=0)                         # version, or by a switch from watch only): it starts clean at the next signal
             return False
         d, L = lad["dir"], lad["L"]                                # ---- a ladder is open
-        if s.get("tp_auto") and lad.get("unit"):                  # the TP follows the day's volatility while the trade is open as well
+        if s.get("tp_auto") and not s.get("fixed_pct") and lad.get("unit") and not lad.get("fixed"):   # the TP follows the day's volatility while the trade is open as well
             units, vd = self._tp_units(s, sym, now)
             cur = lad.get("tpu") or round(lad["tpf"] / lad["unit"], 2)
             if vd and abs(units - cur) >= 0.5 - 1e-9 and act:      # in steps of half a unit or more, so the orders are not redone for nothing
@@ -2587,7 +2606,7 @@ class Bot:
             return None
         src, name = self._plan_source(sym)
         unit, g = fs["unit"], self.S["guard"]
-        tpf, stepf = max(0.002, self._tp_units(src, sym, now)[0] * unit), max(0.002, src["vol_step"] * unit)
+        tpf, stepf = self._dists(src, unit, self._tp_units(src, sym, now)[0])
         qty = p.contracts * p.contract_size
         value = qty * p.entry
         tp, mark = p.entry * (1 + d * tpf), p.mark or p.entry
