@@ -308,7 +308,7 @@ check("a reduce by hand: the position is smaller, the target covers what is left
       r["ok"] and abs(p2.contracts / p.contracts - 0.6) < 0.02 and lad["rungs"] == 3 and len([o for o in rows if not o["reduce"]]) == n_rest
       and abs([o for o in rows if o["reduce"]][0]["qty"] - p2.contracts * 0.0001) < 1e-9 and lad.get("banked", 0) != 0, f"{p2.contracts}/{p.contracts} {lad['rungs']} {rows}")
 r = cmd(bot, "order", symbol=BTC, side="long", type="limit", reduce=True, size=50, price=61000)
-check("a waiting limit reduce is refused on a ladder: it keeps its own target order", not r["ok"] and "own TP order" in r["msg"], r["msg"])
+check("a waiting limit close on a ladder is accepted: it is your order, next to the ladder's own TP", r["ok"] and "limit order placed" in r["msg"], r["msg"])
 banked = lad["banked"]
 n0 = len(bot.st["trades"])
 tp = [o for o in ex.open_orders([BTC]) if o["reduce"]][0]["price"]

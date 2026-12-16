@@ -702,9 +702,11 @@ class PaperExchange:
         return rows
 
     def set_take_profit(self, pos, price):
-        p = self.s["positions"].get(self._key(pos.symbol, pos.side))
+        k = self._key(pos.symbol, pos.side)
+        p = self.s["positions"].get(k)
         if p:
             p["tp"] = float(price)
+            return {"id": "tp|" + k}
 
     def cancel_all_orders(self, symbols, keep_stops=False):
         self.s["limits"] = [o for o in self.s["limits"] if o["symbol"] not in symbols]

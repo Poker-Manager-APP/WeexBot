@@ -384,7 +384,7 @@ function splitBoard(ls) {
 }
 
 function orderRow(x, p) {                        // one open order, listed the way an exchange lists it
-  const closing = x.role === "target" || x.role === "stop" || !!x.reduce;
+  const closing = x.role === "target" || x.role === "close" || x.role === "stop" || !!x.reduce;
   const long = p ? p.side === "long" : closing ? x.side === "sell" : x.side === "buy";
   const type = x.role === "stop" ? "SL" : x.role === "target" ? (x.price ? "TP · Limit" : "TP") : x.price ? "Limit" : "Trigger";
   const tag = p && p.managed === "ladder" && x.role === "re-entry" ? " · DCA order" : "";
@@ -838,14 +838,14 @@ function orderSheet(symbol, side) {
   const close = !!pos && pos.side !== side, ladder = !!pos && pos.managed === "ladder", live = S.mode === "live";
   const last = pos ? pos.mark : (S.prices || {})[symbol] || ((S.top || []).find(r => r.symbol === symbol) || {}).last || null;
   OF = {symbol, name: sym(symbol), coin: symbol.split("/")[0], side: close ? pos.side : side, reduce: close, add: !!pos && !close, ladder, pos, price: last, type: "market", all: close};
-  const types = close ? (ladder ? ["market"] : ["limit", "market"]) : ["limit", "market"].concat(opt.trigger && !ladder ? ["trigger"] : []);
+  const types = close ? ["limit", "market"] : ["limit", "market"].concat(opt.trigger && !ladder ? ["trigger"] : []);
   const tabs = `<div class="otabs">${types.map(t => `<button class="${t === "market" ? "on" : ""}" data-act="of-type" data-type="${t}">${cap1(t)}</button>`).join("")}</div>`;
   const head = `<div class="ohead"><h3>${esc(OF.name)} <span class="sub">Perpetual</span></h3><span class="tag${live ? " live" : ""}">${live ? "LIVE" : "Demo"}</span></div>`;
   const quick = `<div class="quick">${[25, 50, 75, 100].map(q => `<button class="small" data-act="of-pct" data-q="${q}">${q}%</button>`).join("")}</div>`;
   let h;
   if (close) {
     h = head + `<p>Close ${OF.side} · Size ${n(pos.notional, 0)} USDT · Entry price ${px(pos.entry)} · Mark price ${px(pos.mark)} · Unrealized PNL <span class="${pnlc(pos.upnl)}">${signed(pos.upnl)} USDT</span></p>
-      ${ladder ? `<p>${esc(pos.owner)} is running on this pair. After a partial close it carries on with the smaller position and keeps its own TP order.</p>` : ""}${tabs}
+      ${ladder ? `<p>${esc(pos.owner)} is running on this pair. A limit close is your own order: the bot leaves it on ${esc(EXN())} when it moves its TP and DCA orders. After a partial close it carries on with the smaller position and keeps its own TP order.</p>` : ""}${tabs}
       <label class="f" data-of="limit" hidden>Price (USDT)${numIn("of_price", last)}</label>
       <label class="f">Amount (USDT)${numIn("of_amount", +pos.notional.toFixed(2))}</label>${quick}`;
   } else {

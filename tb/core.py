@@ -1410,16 +1410,71 @@ class Bot:
             need = max(need, gap * (1.1 if k < len(weights) - 1 else 1.0))
         return max(1, min(int(L_set), int(1 / (need + MMR))))
 
-    def _sl_tp(self, p, want):
+    def _sl_tp(self, p, want, lad=None):
         """Sends a ladder's TP order. None when the exchange took it, else what it answered. A refusal is not raised: the
-        DCA orders, and the close at market once the price is past the TP, must not depend on this one order."""
+        DCA orders, and the close at market once the price is past the TP, must not depend on this one order. With `lad`,
+        the order's id is kept as the ladder's own, so only it is ever cancelled by the ladder."""
         try:
-            self.ex.set_take_profit(p, want)
+            r = self.ex.set_take_profit(p, want)
+            if lad is not None:
+                lad["tp_id"] = self._own(lad, r)
             return None
         except ReadOnly:
             raise
         except Exception as e:
             return f"{type(e).__name__}: {str(e)[:160]}"
+
+    @staticmethod
+    def _own(lad, r):
+        """Keeps the id of an order the ladder placed. Orders without a known id are left to the price match in _sl_cancel."""
+        oid = str((r or {}).get("id") or "") if isinstance(r, dict) else ""
+        lad.setdefault("ids", [])
+        if oid:
+            lad["ids"].append(oid)
+        else:
+            lad["ids_partial"] = True                         # its own orders are then also recognised by price
+        return oid or None
+
+    def _sl_cancel(self, sym, lad, d):
+        """Takes the ladder's own resting orders (its TP and DCA orders) off the exchange, and nothing else: close orders and
+        other orders you placed yourself on the pair stay. Its own orders are known by id; a trade from before ids were kept,
+        or an order whose id the exchange did not give back, is recognised by side and price (the TP price, a DCA price)."""
+        ids = set(lad.get("ids") or [])
+        try:
+            rows = self.ex.open_orders([sym])
+        except Exception:
+            rows = None
+        if rows is None:                                      # the order list could not be read: cancel the known ids blindly
+            targets = [(i, False) for i in ids]
+        else:
+            close = "sell" if d > 0 else "buy"
+            near = lambda a, b: a and b and abs(a / b - 1) < 1e-6
+            known = "ids" in lad and not lad.get("ids_partial")
+            targets = []
+            for o in rows:
+                oid = str(o.get("id") or "")
+                if oid in ids:
+                    targets.append((oid, bool(o.get("algo"))))
+                elif not known and o.get("price") and not o.get("algo") and (
+                        (o["side"] == close and near(o["price"], lad.get("tp")))
+                        or (o["side"] != close and any(near(o["price"], x) for x in lad.get("levels", [])))):
+                    targets.append((oid, False))
+        for oid, algo in targets:
+            try:
+                self.ex.cancel_order(sym, oid, algo)
+            except ReadOnly:
+                raise
+            except Exception:
+                pass                                          # filled or gone meanwhile
+        if rows is not None and targets:                      # still there: try again at the next check rather than place a second copy
+            try:
+                left = {str(o.get("id") or "") for o in self.ex.open_orders([sym])} & {t[0] for t in targets}
+            except Exception:
+                left = set()
+            if left:
+                raise RuntimeError(f"{self.exn} did not cancel {len(left)} of the ladder's own orders on {_pair(sym)}; trying again at the next check")
+        lad["ids"], lad["tp_id"] = [], None
+        lad.pop("ids_partial", None)
 
     def _sl_gap(self, s, lad, p, want, tp_err, missing, dca_err, now):
         """Records which of a ladder's orders are not on the exchange and why, says so (with the exact order, so the cause can
@@ -1691,6 +1746,25 @@ class Bot:
             return False
         beyond_tp = d * (px - lad["tp"])                          # > 0: price is past the target
         beyond_liq = -d * (px - lad["liq"]) if L > 1 else -1.0    # > 0: price is past the liquidation price
+        if lad["live"] and not mine and not lad.get("gone"):     # missing once: look again before treating the trade as over
+            try:
+                again = [q for q in self.ex.snapshot().positions if q.symbol == sym and q.side == side]
+            except Exception:
+                again = None
+            tp_id = lad.get("tp_id")
+            try:
+                tp_rests = bool(tp_id) and tp_id in {str(o.get("id") or "") for o in self.ex.open_orders([sym])}
+            except Exception:
+                tp_rests = False
+            if again or again is None or tp_rests:              # back, unreadable, or its TP order still waits: not closed, or not sure yet
+                if not again:
+                    lad["gone"] = now
+                    self.log("strategy", f"{s['name']}: {self.exn} did not list the {_pair(sym)} {side} just now"
+                                         + (", but its TP order is still there" if tp_rests else "") + ". Nothing is cancelled; the bot looks again at the next check.")
+                    return False
+                mine = again
+        if mine:
+            lad.pop("gone", None)
         if lad["live"] and not mine:                              # the position is gone: target filled, liquidated, or closed elsewhere
             best = worst = px                                     # judged by where the price went since the bot last saw the position, not
             try:                                                  # by where it is now: the target order may have filled a while ago
@@ -1719,8 +1793,8 @@ class Bot:
             if lad.get("order") != mark:
                 value = p.contracts * p.contract_size * p.entry
                 filled = self._sl_filled(lad, value)              # how many of the planned entries the position holds
-                self.ex.cancel_all_orders([sym], keep_stops=True)
-                tp_err = self._sl_tp(p, want)                     # None, or what the exchange answered when it would not take the TP order
+                self._sl_cancel(sym, lad, d)                      # its own TP and DCA orders only: your own orders on the pair stay
+                tp_err = self._sl_tp(p, want, lad)                # None, or what the exchange answered when it would not take the TP order
                 refused, missing, dca_err, held = [], [], None, False
                 for k in range(filled, adds + 1):                 # the entries still to come: all of them, or only the next one
                     tag = tags[k] if k < len(tags) else ""
@@ -1732,7 +1806,7 @@ class Bot:
                     size = lad["sizes"][k] if k > filled else min(lad["sizes"][k], sum(lad["sizes"][:k + 1]) - value)    # a part-filled one: only the rest
                     if size >= MIN_ORDER_USDT:
                         try:
-                            self.ex.place_limit(sym, side, size, lad["levels"][k - 1])
+                            self._own(lad, self.ex.place_limit(sym, side, size, lad["levels"][k - 1]))
                         except ValueError as e:                   # too small for this market at that price: say so, do not retry every check
                             refused.append(f"DCA order {k} ({e})")
                             continue                              # and the one after it becomes the next
@@ -1767,7 +1841,7 @@ class Bot:
                 value = p.contracts * p.contract_size * p.entry   # an order that did not go out is tried again by itself: nothing else is cancelled or redone
                 filled = self._sl_filled(lad, value)
                 had_tp = bool(lad.get("tp_missing"))
-                tp_err = self._sl_tp(p, want) if had_tp else None
+                tp_err = self._sl_tp(p, want, lad) if had_tp else None
                 missing, dca_err = [], None
                 for k in lad.get("dca_missing") or []:
                     if not filled <= k <= adds:
@@ -1775,7 +1849,7 @@ class Bot:
                     size = lad["sizes"][k] if k > filled else min(lad["sizes"][k], sum(lad["sizes"][:k + 1]) - value)
                     if size >= MIN_ORDER_USDT:
                         try:
-                            self.ex.place_limit(sym, side, size, lad["levels"][k - 1])
+                            self._own(lad, self.ex.place_limit(sym, side, size, lad["levels"][k - 1]))
                         except ValueError:
                             pass
                         except ReadOnly:
@@ -2944,8 +3018,6 @@ class Bot:
         whole = bool(a.get("all")) or not size or size >= p.notional * 0.999
         if kind == "market" and whole:
             return self._c_close({"symbol": sym, "side": side})
-        if kind == "limit" and lad is not None:
-            raise ValueError(f"'{own[1]['name']}' is running on {_pair(sym)} and keeps its own TP order. Close with a Market order.")
         if kind == "limit" and d * (price - px) <= 0 and post_only:
             raise ValueError("a Post only order must rest in the order book; at this price it would fill immediately")
         contracts = p.contracts if whole else p.contracts * size / p.notional
@@ -3002,7 +3074,9 @@ class Bot:
         lad = own[2].get("lad") if own and own[0] == "ladder" else None
         closing = bool(pos) and row["side"] == ("sell" if pos[0].side == "long" else "buy")
         if lad is not None and closing and row.get("price"):
-            raise ValueError(f"that is the strategy's own TP order on {_pair(sym)}; the strategy keeps it in place. To exit the position, use Close.")
+            tid = lad.get("tp_id")
+            if (str(row.get("id") or "") == tid) if ("ids" in lad and tid) else abs(row["price"] / lad["tp"] - 1) < 1e-6:
+                raise ValueError(f"that is the strategy's own TP order on {_pair(sym)}; the strategy keeps it in place. To exit the position, use Close.")
         if lad is not None and "tpf" in lad and not closing and row.get("price"):
             filled = self._sl_filled(lad, pos[0].contracts * pos[0].contract_size * pos[0].entry)
             near = sorted((abs(lad["levels"][k - 1] / row["price"] - 1), k) for k in range(filled, len(lad["sizes"])))
@@ -3158,7 +3232,7 @@ class Bot:
         for p in snap.positions:
             held.setdefault(p.symbol, p)
         by, other = {}, []
-        ladders = {}
+        ladders, own_tp = {}, {}
         for o in self.orders:
             p = held.get(o["symbol"])
             if not p:
@@ -3167,12 +3241,18 @@ class Bot:
             if p.symbol not in ladders:
                 own = self._owner(p.symbol, p.side)
                 ladders[p.symbol] = bool(own and own[0] == "ladder")
+                lad = (own[2].get("lad") or {}) if ladders[p.symbol] else {}
+                own_tp[p.symbol] = (lad.get("tp_id"), lad.get("tp"), "ids" in lad)
             closing = o["side"] == ("sell" if p.side == "long" else "buy")
             role = ("target" if o["price"] else "stop") if closing else ("re-entry" if ladders[p.symbol] else "add")
+            if ladders[p.symbol] and role == "target":            # the ladder's own TP, or a close order you placed yourself
+                tid, tpx, known = own_tp[p.symbol]
+                mine_tp = (str(o.get("id") or "") == tid) if (known and tid) else bool(tpx and abs(o["price"] / tpx - 1) < 1e-6)
+                role = "target" if mine_tp else "close"
             can = bool(o.get("id")) and not (ladders[p.symbol] and role == "target")     # a ladder keeps its own target in place
             by.setdefault((p.symbol, p.side), []).append({**o, "role": role, "can_cancel": can})
         for (sym, _side), rows in by.items():                 # target first, then the entries nearest the price first, then stops
-            rows.sort(key=lambda o: ({"target": 0, "re-entry": 1, "add": 1, "stop": 2}[o["role"]], abs((o["price"] or o["trigger"] or 0) - held[sym].mark)))
+            rows.sort(key=lambda o: ({"target": 0, "close": 0.5, "re-entry": 1, "add": 1, "stop": 2}[o["role"]], abs((o["price"] or o["trigger"] or 0) - held[sym].mark)))
         return by, other
 
     def _coin_template(self):
@@ -3285,7 +3365,10 @@ class Bot:
         if s["kind"] not in SLAD or not lad or not lad.get("live") or self.dry:
             return ""
         side = "long" if lad["dir"] > 0 else "short"
-        self.ex.cancel_all_orders([s["symbol"]], keep_stops=True)
+        try:
+            self._sl_cancel(s["symbol"], lad, lad["dir"])
+        except RuntimeError:
+            pass
         for p in self.ex.snapshot().positions:
             if p.symbol == s["symbol"] and p.side == side:
                 self.ex.set_take_profit(p, p.entry * (1 + lad["dir"] * lad["tpf"]))
