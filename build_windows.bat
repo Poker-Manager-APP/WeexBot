@@ -22,7 +22,7 @@ python -m pip install --upgrade pip >nul
 echo [2/4] Downloading the parts (a few minutes the first time)...
 pip install -r requirements.txt -r requirements-desktop.txt || goto fail
 echo [3/4] Running the checks on this computer...
-for %%T in (test_strategy test_bot test_control test_dashboard test_app test_market test_weex_calls test_weex_bot test_coins test_signal_ladder test_hand_orders test_manual_plan test_bot_off test_reverse test_tp_auto test_refused test_dca_one test_advisor test_update test_grid test_range_tools test_extras) do (
+for %%T in (test_strategy test_bot test_control test_dashboard test_app test_market test_weex_calls test_weex_bot test_coins test_signal_ladder test_hand_orders test_manual_plan test_bot_off test_reverse test_tp_auto test_refused test_dca_one test_advisor test_update test_grid test_range_tools test_extras test_own_orders) do (
   python tests\%%T.py >build_check.txt 2>&1
   if errorlevel 1 (
     echo.

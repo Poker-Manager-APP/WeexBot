@@ -1,1 +1,1 @@
-v2.29: Backtest leaves out the buy-pressure filter (no history of it; with it on, a backtest made no trades) and says so, explains when a strategy could not trade, and can run the other TP/DCA setting (fixed % or units) as a what-if without changing the strategy.
+v2.30: The bot cancels only the orders it placed. Your close orders on a position it manages stay when it moves its TP and DCA orders, and the app takes a limit close on such a position. A position WEEX leaves out of one answer is checked again before the trade is treated as over. Backtests start from your equity.
