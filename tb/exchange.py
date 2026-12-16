@@ -145,12 +145,14 @@ class WeexExchange:
         bal = self.x.fetch_balance({"type": "swap"})
         u = bal.get("USDT") or {}
         wallet, avail = float(u.get("total") or 0), float(u.get("free") or 0)
-        out, marks = [], {}
+        out, marks, self.separated = [], {}, set()
         for p in self.x.fetch_positions():
             size = float(p.get("contracts") or 0)              # WEEX reports the size in the coin
             if size <= 0:
                 continue
             sym = p["symbol"]
+            if str((p.get("info") or {}).get("separatedMode") or "").upper() == "SEPARATED":
+                self.separated.add(sym)
             if sym not in marks:
                 marks[sym] = self.last_price(sym)              # WEEX does not send a mark price with the position
             mark, step = marks[sym], self._step(sym)
@@ -158,6 +160,7 @@ class WeexExchange:
             margin = float(p.get("initialMargin") or 0) or (notional / lev if lev else 0.0)
             out.append(Position(sym, p.get("side") or "long", float(round(size / step)), step, notional, margin, lev,
                                 float(p.get("unrealizedPnl") or 0), mark, float(p.get("entryPrice") or 0)))
+        out = _merge(out)                                      # separated positions on one side: one position, as the bot manages it
         upnl = sum(p.upnl for p in out)
         equity = wallet if self.wallet_includes_upnl else wallet + upnl
         return Snapshot(wallet, avail, upnl, equity, out)
@@ -198,13 +201,20 @@ class WeexExchange:
 
     # ---- writes
     def prepare_symbol(self, symbol, leverage):
+        """Isolated margin, COMBINED (one position per side, as the bot needs: a close order for the whole size is refused
+        when WEEX keeps every fill as its own SEPARATED position), and the leverage."""
         self._guard()
-        for fn in (lambda: self.x.set_margin_mode("isolated", symbol),
-                   lambda: self.x.set_leverage(int(leverage), symbol, {"marginMode": "isolated"})):
-            try:
-                fn()
+        try:
+            self.x.set_margin_mode("isolated", symbol, {"separatedType": "COMBINED"})
+        except Exception:
+            try:                   # WEEX did not take the combined setting with it: isolated alone (the bot warns if it is separated)
+                self.x.set_margin_mode("isolated", symbol)
             except Exception:      # already set, or a position is open: not fatal
                 pass
+        try:
+            self.x.set_leverage(int(leverage), symbol, {"marginMode": "isolated"})
+        except Exception:
+            pass
 
     def open_position(self, symbol, side, usdt, stop_pct=0.0):
         self._guard()
@@ -791,6 +801,22 @@ def _min_coins(m, coins_per_unit):
 
 def _min_cost(m):
     return float(((m.get("limits") or {}).get("cost") or {}).get("min") or 0)
+
+
+def _merge(ps):
+    """Positions WEEX keeps separately on the same pair and side (isolated SEPARATED mode) added into one."""
+    by = {}
+    for p in ps:
+        k = (p.symbol, p.side)
+        if k not in by:
+            by[k] = p
+            continue
+        a = by[k]
+        c = a.contracts + p.contracts
+        entry = (a.entry * a.contracts + p.entry * p.contracts) / c if c else a.entry
+        by[k] = Position(a.symbol, a.side, c, a.contract_size, a.notional + p.notional, a.margin + p.margin, a.leverage,
+                         a.upnl + p.upnl, a.mark, entry)
+    return list(by.values())
 
 
 def _closes(o):

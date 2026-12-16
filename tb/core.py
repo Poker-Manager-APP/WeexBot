@@ -587,6 +587,11 @@ class Bot:
             self.market.set_coins([mkt.coin_of(s["symbol"]) for s in self.S["strategies"] if s["enabled"]])
         g, base = self.S["guard"], self.S["account"]["base_stake_usdt"]
         snap = self.ex.snapshot()
+        for sym in sorted(getattr(self.ex, "separated", None) or ()):
+            if self._once(f"separated:{sym}", 6 * 3600):
+                self.log("error", f"{self.exn} holds {_pair(sym)} as separated positions (isolated margin, separated mode): every fill is its own "
+                                  f"position there, so the TP order and other close orders for the whole size are refused. In the {self.exn} app set "
+                                  f"{_pair(sym)} to isolated margin, combined mode. The bot already asks for combined when it sets up a pair.", alert=True)
         try:
             self._hand_gone(snap, now)                          # before any strategy looks at the pair
         except ReadOnly:

@@ -1,2 +1,2 @@
 """Trading bot for WEEX futures."""
-__version__ = "2.24"
+__version__ = "2.25"

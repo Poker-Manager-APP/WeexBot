@@ -87,7 +87,10 @@ def fake_fetch(url, method="GET", headers=None, body=None):
         n = int(fields.get("limit", 5))
         start = (NOW[0] // step) * step - (n - 1) * step            # last row is the still-forming candle
         return [[start + i * step, "60000", "61000", "59000", str(60000 + i), "10", start + (i + 1) * step - 1, "600000", 5, "5", "300000"] for i in range(n)]
-    return RESP[(method, u.path)]
+    r = RESP[(method, u.path)]
+    if isinstance(r, Exception):                                      # what ccxt raises when WEEX answers with an error
+        raise r
+    return r
 
 
 x = ccxt.weex({"apiKey": "KEY", "secret": "SECRET", "password": "PASSPHRASE", "enableRateLimit": False, "options": {"defaultType": "swap"}})
@@ -286,6 +289,23 @@ lv, mt = last("/capi/v3/account/leverage")["fields"], last("/capi/v3/account/mar
 check("leverage and isolated margin are set on the symbol, for both directions",
       (lv["symbol"], lv["marginType"], float(lv["isolatedLongLeverage"]), float(lv["isolatedShortLeverage"])) == ("BTCUSDT", "ISOLATED", 3.0, 3.0)
       and mt["marginType"] == "ISOLATED", str(lv) + str(mt))
+check("isolated margin is asked for in COMBINED mode (one position per side)", mt.get("separatedType") == "COMBINED", str(mt))
+keep = RESP[("POST", "/capi/v3/account/marginType")]
+RESP[("POST", "/capi/v3/account/marginType")] = ccxt.BadRequest('weex {"code":-1140,"msg":"Parameter validation failed."}')
+n_mt = len([c for c in calls if c["path"] == "/capi/v3/account/marginType"])
+ex.prepare_symbol(SYM, 3)
+tried = [c["fields"] for c in calls if c["path"] == "/capi/v3/account/marginType"][n_mt:]
+check("if WEEX does not take the combined setting, isolated alone is asked for, and the leverage is still set",
+      len(tried) == 2 and tried[0].get("separatedType") == "COMBINED" and "separatedType" not in tried[1] and last("/capi/v3/account/leverage") is not None, str(tried))
+RESP[("POST", "/capi/v3/account/marginType")] = keep
+
+from tb.exchange import _merge, Position as _P                                  # noqa: E402
+m = _merge([_P(SYM, "short", 1000.0, 0.0001, 4330.0, 433.0, 10.0, -5.0, 43300.0, 43200.0),
+            _P(SYM, "short", 384.0, 0.0001, 1662.7, 166.3, 10.0, 2.0, 43300.0, 43500.0),
+            _P(SYM, "long", 10.0, 0.0001, 43.3, 4.3, 10.0, 0.0, 43300.0, 43000.0)])
+s0 = [p for p in m if p.side == "short"][0]
+check("separated positions on one side are read as one: whole size, margin, P&L and the weighted entry price",
+      len(m) == 2 and s0.contracts == 1384.0 and abs(s0.margin - 599.3) < 1e-9 and s0.upnl == -3.0 and abs(s0.entry - (1000 * 43200 + 384 * 43500) / 1384) < 1e-9, str(m))
 
 n_algo = len([c for c in calls if c["path"] == "/capi/v3/algoOpenOrders"])
 ex.cancel_all_orders([SYM], keep_stops=True)

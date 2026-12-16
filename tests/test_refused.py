@@ -151,5 +151,15 @@ tp = bot.st["strat"][list(bot.st["mlad"].values())[0]["id"]]["lad"]["tp"]
 step(bot, feed, tp * 1.001)
 check("... and it is closed at market when the price reaches its TP", pos(ex) is None and orders(ex) == [] and bot.st["trades"][-1]["rule"] == "Manual + DCA")
 
+# ---- WEEX holding a pair as separated positions: said once, with what to change
+bot, ex, feed, alerts, sig = make([LADDER], votes=(0, 0), start=10000.0)
+ex.separated = {BTC}
+step(bot, feed); step(bot, feed); step(bot, feed, minutes=5)
+m = [t for k, t in alerts if "separated positions" in t]
+check("separated mode on a pair: one alert naming the pair and the setting to change", len(m) == 1 and "BTCUSDT" in m[0] and "combined mode" in m[0], str(m))
+ex.separated = set()
+step(bot, feed, minutes=60 * 7)
+check("not repeated once it is fixed", len([t for k, t in alerts if "separated positions" in t]) == 1)
+
 print("\nALL PASS" if ok else "\nSOME FAILED")
 sys.exit(0 if ok else 1)
