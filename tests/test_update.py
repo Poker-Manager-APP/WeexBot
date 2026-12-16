@@ -152,5 +152,32 @@ try:
 except ValueError as e:
     check("a source that is not owner/name is refused", "owner/name" in str(e) and app.app_settings()["update_repo"] == "me/WeexBot")
 
+# ---- the program itself starts and serves its page (catches a start-up error before it reaches the build)
+import socket  # noqa: E402
+import subprocess  # noqa: E402
+import time  # noqa: E402
+import urllib.request  # noqa: E402
+sk = socket.socket()
+sk.bind(("127.0.0.1", 0))
+port = sk.getsockname()[1]
+sk.close()
+h2 = tempfile.mkdtemp()
+with open(os.path.join(h2, "local.json"), "w") as f:
+    json.dump({"dashboard": {"port": port}}, f)
+proc = subprocess.Popen([sys.executable, os.path.join(ROOT, "run.py"), "--quiet", "--no-tray", "--home", h2], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+code, body = None, b""
+for _ in range(60):
+    if proc.poll() is not None:
+        break
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/review", timeout=3) as r:
+            code, body = r.status, r.read()
+        break
+    except Exception:
+        time.sleep(0.5)
+proc.kill()
+out = proc.communicate()[0].decode("utf-8", "replace")
+check("the program starts and its review page answers on this computer without a password", code == 200 and b"{" in body[:5], out[-600:])
+
 print("\nALL PASS" if ok else "\nSOME FAILED")
 sys.exit(0 if ok else 1)

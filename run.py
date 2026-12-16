@@ -33,13 +33,6 @@ def load_env(path):
 
 
 def main():
-    if len(sys.argv) > 2 and sys.argv[1] == "--finish-update":          # second half of an update: see tb/update.py
-        from tb import update
-        target, pids = sys.argv[2], [int(x) for x in sys.argv[3].split(",") if x.strip().isdigit()]
-        log = sys.argv[sys.argv.index("--log") + 1] if "--log" in sys.argv else os.devnull
-        rest = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
-        update.finish(target, pids, rest, log)
-        return
     ap = argparse.ArgumentParser()
     ap.add_argument("--home", help="settings folder (default: next to run.py, or %%LOCALAPPDATA%%\\ToobitBot for the packaged program)")
     ap.add_argument("--once", action="store_true", help="one pass, print the status, exit")
