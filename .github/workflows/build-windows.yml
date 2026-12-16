@@ -1,11 +1,13 @@
 # Builds WeexBot.exe on a Windows machine at GitHub and attaches it to the run as a download.
-# A tag like v2.24 also publishes it as a release, with its SHA-256 file: the bot's "Check for update" reads that.
+# A published release (tag like v2.24) gets the built WeexBot.exe and its SHA-256 file attached: the bot's
+# "Check for update" reads those.
 name: Build Windows program
 on:
   workflow_dispatch:
   push:
     branches: [main]
-    tags: ["v*"]
+  release:
+    types: [published]
 permissions:
   contents: write
 jobs:
@@ -44,14 +46,14 @@ jobs:
         shell: pwsh
         run: (Get-FileHash dist\WeexBot.exe -Algorithm SHA256).Hash.ToLower() + "  WeexBot.exe" | Out-File -Encoding ascii -NoNewline dist\WeexBot.exe.sha256
       - name: Check the version number matches the tag
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'release'
         shell: pwsh
         run: |
           $v = python -c "import tb; print(tb.__version__)"
-          if ("v$v" -ne "${{ github.ref_name }}") { throw "tb/__init__.py says $v but the tag is ${{ github.ref_name }}" }
-      - name: Publish the release
-        if: startsWith(github.ref, 'refs/tags/v')
+          if ("v$v" -ne "${{ github.event.release.tag_name }}") { throw "tb/__init__.py says $v but the release is ${{ github.event.release.tag_name }}" }
+      - name: Attach the program to the release
+        if: github.event_name == 'release'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" dist\WeexBot.exe dist\WeexBot.exe.sha256 --title "${{ github.ref_name }}" --notes-file RELEASE_NOTES.md
+        run: gh release upload "${{ github.event.release.tag_name }}" dist\WeexBot.exe dist\WeexBot.exe.sha256 --clobber --repo "${{ github.repository }}"
