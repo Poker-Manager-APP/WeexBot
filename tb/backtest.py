@@ -75,6 +75,10 @@ def run(strategy, m5, start_usdt, guard, fees, contract_size, min_usdt=None, pro
         raise ValueError("a backtest works for the signal ladder, range reversal, grid, ladder and the chart-signal strategies")
     s = copy.deepcopy(strategy)
     s.update(enabled=True, trade=True, refresh_seconds=0)
+    left_out = []
+    if float(s.get("min_buy_pct") or 0) > 0:                # spot buy pressure across exchanges: no history of it to replay
+        s["min_buy_pct"] = 0.0
+        left_out.append("the buy-pressure filter (there is no history of it to replay)")
     for k in ("id", "group", "created"):
         s.pop(k, None)
     g = {**guard, "goal_multiple": 1000.0, "floor_on": False}                   # the strategy on its own: no account TP or trailing stop
@@ -84,6 +88,14 @@ def run(strategy, m5, start_usdt, guard, fees, contract_size, min_usdt=None, pro
     ex = PaperExchange(feed, start_usdt=start_usdt, fee=fees["taker"], slip=fees.get("slippage", 0.0002), maker=fees["maker"], name="WEEX", can_bank=False)
     bot = core.Bot(cfg, ex, None, notify=None, clock=feed.now)
     bot._board = lambda now: None                                               # the signals board is for the app, not the strategy
+    held, block = {}, bot._sl_block
+
+    def counted(st_, ss_, why):                                                 # why it did not trade, counted once per hour
+        k = why.split(" USDT")[0][:90] if "USDT" in why else why[:90]
+        hours = held.setdefault(k, {"why": why, "hours": set()})
+        hours["hours"].add(int(feed.t // 3600))
+        return block(st_, ss_, why)
+    bot._sl_block = counted
     t_start = m5[0][0] + WARMUP_DAYS * 86_400_000
     first = next(i for i, r in enumerate(m5) if r[0] >= t_start)
     curve, peak, dd, n = [], float(start_usdt), 0.0, len(m5) - first
@@ -121,7 +133,10 @@ def run(strategy, m5, start_usdt, guard, fees, contract_size, min_usdt=None, pro
                     "grids": sum(1 for t in trades if t.get("how") == "grid") + (1 if gr and gr.get("status") != "stopped" else 0)}
            if s["kind"] == "grid" else None,
            "hows": {}, "list": [{k: t.get(k) for k in ("t0", "t1", "dir", "how", "usdt", "entries", "first", "out")} for t in trades[-60:]],
-           "curve": curve, "time": time.time()}
+           "curve": curve, "time": time.time(), "left_out": left_out,
+           "blocked": [[v["why"], len(v["hours"])] for v in sorted(held.values(), key=lambda v: -len(v["hours"]))[:3]],
+           "tested": {k: strategy.get(k) for k in ("fixed_pct", "tp_pct", "dca_pct", "vol_target", "vol_step", "tp_auto", "ladder_adds", "exchange_leverage", "risk_pct")
+                      if k in strategy}}
     for t in trades:
         h = core.HOW_WORDS.get(t.get("how"), t.get("how") or "?")
         res["hows"][h] = res["hows"].get(h, 0) + 1

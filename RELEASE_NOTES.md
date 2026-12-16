@@ -1,1 +1,1 @@
-v2.28: TP and DCA step as a fixed % (Edit a signal ladder or range reversal > "Set TP and DCA as a fixed %"). Defaults 0.75% TP and 1% DCA step; off until you turn it on. Open trades keep their orders; the next trade uses the new numbers.
+v2.29: Backtest leaves out the buy-pressure filter (no history of it; with it on, a backtest made no trades) and says so, explains when a strategy could not trade, and can run the other TP/DCA setting (fixed % or units) as a what-if without changing the strategy.

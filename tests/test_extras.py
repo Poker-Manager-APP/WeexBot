@@ -89,6 +89,9 @@ check("the summary has what the app shows", all(k in r for k in ("max_dd", "fees
 S = {"name": "Signal ladder BTC", "kind": "signal_ladder", "symbol": BTC, **core.KIND_INFO["signal_ladder"]["presets"][0]["fields"], "risk_pct": 0.1}
 r2 = backtest.run(S, m5, 1000.0, guard, fees, 0.0001)
 check("the signal ladder runs on the same candles", r2["trades"] >= 1 and r2["trades"] == sum(r2["hows"].values()), str(r2["hows"]))
+r3 = backtest.run({**S, "risk_pct": 0.001}, m5, 1000.0, guard, fees, 0.0001, min_usdt=lambda sym, px: 50.0)
+check("a strategy that could not trade says why", r3["trades"] == 0 and r3["blocked"] and "min. order size" in r3["blocked"][0][0].lower() and r3["blocked"][0][1] > 0,
+      str(r3["blocked"]))
 try:
     backtest.run({**S, "kind": "ai"}, m5, 1000.0, guard, fees, 0.0001)
     check("AI decisions cannot be backtested", False)
@@ -142,6 +145,23 @@ while time.time() < end and a.backtest_status()["running"]:
 b = a.backtest_status()
 check("the app runs a backtest on a side thread and keeps the result", "started" in msg and not b["running"] and b["result"] and b["result"]["days"] == 7.0
       and not b["error"], str(b.get("error")))
+lb = a.bot.submit("strategy_add", {"fields": {"kind": "signal_ladder", "name": "SL ETH", "symbol": "ETH/USDT:USDT", "min_buy_pct": 0.52,
+                                               **core.KIND_INFO["signal_ladder"]["presets"][0]["fields"]}})
+lid = next(x["id"] for x in a.bot.S["strategies"] if x["kind"] == "signal_ladder")
+a.backtest_start(lid, 7, {"fixed_pct": True, "tp_pct": 0.0075, "dca_pct": 0.01})
+end = time.time() + 120
+while time.time() < end and a.backtest_status()["running"]:
+    time.sleep(0.2)
+b2 = a.backtest_status()
+st = next(x for x in a.bot.S["strategies"] if x["id"] == lid)
+check("a what-if run: other settings for this run only, the strategy itself unchanged", b2["result"] and b2["result"]["tested"]["fixed_pct"] is True
+      and b2["result"]["tested"]["tp_pct"] == 0.0075 and st["fixed_pct"] is False, str(b2.get("error")))
+check("the buy-pressure filter is left out and the result says so", any("buy-pressure" in x for x in b2["result"]["left_out"]) and st["min_buy_pct"] == 0.52)
+try:
+    a.backtest_start(lid, 7, {"tp_pct": 0.9, "fixed_pct": True})
+    check("a what-if with a setting out of range is refused", False)
+except ValueError as e:
+    check("a what-if with a setting out of range is refused", "0.1% to 20%" in str(e), str(e))
 check("the live bot was not touched by it", not a.bot.st.get("trades") and not [p for p in a.bot.ex.snapshot().positions])
 for bad, why in ((7, "already"), (10, "7, 14 or 30")):
     try:

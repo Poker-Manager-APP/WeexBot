@@ -1016,7 +1016,7 @@ function editStrategy(x) {
             v => cmd("strategy_set", {id: x.id, fields: v}));
 }
 
-let BT = null, btTimer = 0;
+let BT = null, btTimer = 0, BT_WHAT = false;
 function backtestSheet(x, r) {
   const res = r && r.result, err = r && r.error, run = r && r.running;
   let h = `<h3>Backtest · ${esc(x.name)}</h3><p>Runs this strategy, with its settings as saved now, over past ${esc(EXN())} 5-minute candles on a practice account with your current balance and fees. No orders are placed. The past does not repeat exactly: use it to compare settings, not as a promise.</p>`;
@@ -1033,8 +1033,13 @@ function backtestSheet(x, r) {
       + kv(`${sym(res.symbol)} itself`, `${px(res.hold_from)} → ${px(res.hold_to)} (${pct(res.hold, 1)})`)
       + (Object.keys(res.hows).length ? `<div class="sub">How trades ended: ${Object.entries(res.hows).map(([k, v]) => `${esc(k)} ${v}`).join(" · ")}</div>` : "")
       + (res.curve.length > 2 ? spark(res.curve.map(c => c[1])) : "");
+    const t = res.tested || {};
+    if (SLAD.includes(x.kind)) h += `<div class="sub">Tested with ${t.fixed_pct ? `TP ${(100 * t.tp_pct).toFixed(2)}% · DCA step ${(100 * t.dca_pct).toFixed(2)}% (fixed)` : `TP ${t.vol_target} · DCA step ${t.vol_step} units`}${r.what ? " (a what-if: the strategy was not changed)" : ""}.</div>`;
+    if ((res.left_out || []).length) h += `<div class="sub">Left out: ${esc(res.left_out.join("; "))}.</div>`;
+    if ((res.blocked || []).length) h += `<div class="sub">Signals it did not trade on: ${res.blocked.map(b => `${esc(b[0])} (${b[1]} h)`).join(" · ")}</div>`;
   }
-  h += `<div class="acts"><button data-act="cancel">Close</button>${[7, 14, 30].map(dd => `<button class="${dd === 30 ? "pri" : ""}" data-act="bt-run" data-id="${esc(x.id)}" data-days="${dd}"${run ? " disabled" : ""}>${dd} days</button>`).join("")}</div>`;
+  const alt = SLAD.includes(x.kind) ? `<button data-act="bt-run" data-id="${esc(x.id)}" data-days="30" data-alt="1"${run ? " disabled" : ""}>30 days ${x.fixed_pct ? "with units" : `with ${(100 * x.tp_pct).toFixed(2)}% / ${(100 * x.dca_pct).toFixed(2)}%`}</button>` : "";
+  h += `<div class="acts"><button data-act="cancel">Close</button>${alt}${[7, 14, 30].map(dd => `<button class="${dd === 30 ? "pri" : ""}" data-act="bt-run" data-id="${esc(x.id)}" data-days="${dd}"${run ? " disabled" : ""}>${dd} days</button>`).join("")}</div>`;
   openSheet(h);
   BT = x.id;
 }
@@ -1042,8 +1047,9 @@ function spark(v) {
   const lo = Math.min(...v), hi = Math.max(...v), w = 300, hgt = 60, sx = i => (i / (v.length - 1)) * w, sy = y => hgt - 4 - (hi > lo ? (y - lo) / (hi - lo) : 0.5) * (hgt - 8);
   return `<svg viewBox="0 0 ${w} ${hgt}" style="width:100%;height:60px;margin-top:8px"><polyline fill="none" stroke="currentColor" stroke-width="1.5" points="${v.map((y, i) => sx(i).toFixed(1) + "," + sy(y).toFixed(1)).join(" ")}"/></svg>`;
 }
-async function backtestRun(id, days) {
-  const r = await post("api/backtest", {id, days});
+async function backtestRun(id, days, fields) {
+  BT_WHAT = !!fields;
+  const r = await post("api/backtest", fields ? {id, days, fields} : {id, days});
   if (r.status === 401) return showLogin(r.body);
   if (r.status !== 200) return toast(r.body.error || "could not start", true);
   backtestPoll(id);
@@ -1054,7 +1060,7 @@ async function backtestPoll(id) {
   try { r = await (await fetch("api/backtest", {cache: "no-store", credentials: "same-origin"})).json(); } catch (e) { return toast("no connection to the bot", true); }
   const x = strat(id);
   if (!x || BT !== id || $("sheet").hidden) return;
-  backtestSheet(x, r);
+  backtestSheet(x, Object.assign(r, {what: BT_WHAT}));
   if (r.running) btTimer = setTimeout(() => backtestPoll(id), 1500);
 }
 
@@ -1202,7 +1208,7 @@ const ACTIONS = {
   close: d => confirmSheet("Close this position?", `${sym(d.symbol)} ${d.side} is closed at market price.`, "Close", () => cmd("close", {symbol: d.symbol, side: d.side}), true),
   "s-edit": d => editStrategy(strat(d.id)),
   bt: async d => { backtestSheet(strat(d.id)); try { const r = await (await fetch("api/backtest", {cache: "no-store", credentials: "same-origin"})).json(); if (r.id === d.id && (r.running || r.result || r.error)) backtestPoll(d.id); } catch (e) { /* nothing yet */ } },
-  "bt-run": d => backtestRun(d.id, +d.days),
+  "bt-run": d => backtestRun(d.id, +d.days, d.alt ? {fixed_pct: !strat(d.id).fixed_pct} : null),
   "s-add": () => addStrategy(),
   "s-new": d => newStrategy(d.kind),
   preset: d => applyPreset(d.kind, +d.i),

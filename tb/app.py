@@ -269,7 +269,7 @@ class App:
         b = getattr(self, "_bt", None) or {}
         return {k: b.get(k) for k in ("running", "step", "progress", "result", "error", "id", "days", "name")}
 
-    def backtest_start(self, sid, days):
+    def backtest_start(self, sid, days, fields=None):
         bot = self.bot
         if not bot:
             raise ValueError("the bot is not running yet")
@@ -283,6 +283,16 @@ class App:
         days = int(days)
         if days not in (7, 14, 30):
             raise ValueError("pick 7, 14 or 30 days")
+        s = dict(s)
+        if fields:                                                    # a what-if: other settings for this run only; the strategy is not changed
+            if not isinstance(fields, dict):
+                raise ValueError("bad settings")
+            f = core.Bot._clean_strategy({k: v for k, v in fields.items() if k not in ("kind", "symbol", "name", "trade", "enabled")})
+            s.update(f)
+            try:
+                core.validate_settings({**copy.deepcopy(bot.S), "strategies": [s]})
+            except ValueError as e:
+                raise ValueError(str(e).replace("settings problems:\n  - ", ""))
         eq = ((bot.status or {}).get("account") or {}).get("equity") or bot.S["account"]["base_stake_usdt"]
         job = self._bt = {"running": True, "step": "getting candles", "progress": 0.0, "id": sid, "days": days, "name": s["name"], "result": None, "error": None}
         args = (copy.deepcopy(s), days, float(eq), copy.deepcopy(bot.S["guard"]), dict(self.cfg["fees"]))
@@ -297,12 +307,14 @@ class App:
             f = self._bt_feed
             now_ms = int(time.time() // 300 * 300 * 1000)
             since = now_ms - (days + backtest.WARMUP_DAYS) * 86_400_000
-            c = getattr(self, "_bt_cache", {}).get(sym)
-            if c and c[1] <= since and time.time() - c[0] < 1800:
+            cache = getattr(self, "_bt_cache", None) or {}
+            cache = self._bt_cache = {k: v for k, v in cache.items() if time.time() - v[0] < 3600}      # an hour, every coin tested
+            c = cache.get(sym)
+            if c and c[1] <= since:
                 m5 = [r for r in c[2] if r[0] >= since]
             else:
                 m5 = f.history(sym, "5m", since, now_ms, lambda x: job.update(progress=0.5 * x))
-                self._bt_cache = {sym: (time.time(), since, m5)}
+                cache[sym] = (time.time(), since, m5)
             if len(m5) < (backtest.WARMUP_DAYS + 1) * 288 * 0.9:
                 raise ValueError(f"{self.exchange_info().get('name', 'the exchange')} gave too few candles for {core._pair(sym)} ({len(m5)})")
             job.update(step="running the strategy", progress=0.5)

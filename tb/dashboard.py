@@ -264,7 +264,7 @@ def make_handler(app, auth):
 
             if path == "/api/backtest":                           # reads past candles and runs on the practice exchange: places nothing
                 try:
-                    return self._json(200, {"ok": True, "msg": app.backtest_start(str(body.get("id") or ""), body.get("days") or 0)})
+                    return self._json(200, {"ok": True, "msg": app.backtest_start(str(body.get("id") or ""), body.get("days") or 0, body.get("fields"))})
                 except (ValueError, TypeError) as e:
                     return self._json(400, {"error": str(e)})
 

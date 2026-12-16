@@ -80,7 +80,7 @@ class FakeApp:
     def backtest_status(self):
         return {"running": False, "result": {"days": 7.0} if self.bt else None}
 
-    def backtest_start(self, sid, days):
+    def backtest_start(self, sid, days, fields=None):
         if days not in (7, 14, 30):
             raise ValueError("pick 7, 14 or 30 days")
         self.bt.append((sid, days))
