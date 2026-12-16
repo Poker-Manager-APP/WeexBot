@@ -162,6 +162,7 @@ try:
     check("a what-if with a setting out of range is refused", False)
 except ValueError as e:
     check("a what-if with a setting out of range is refused", "0.1% to 20%" in str(e), str(e))
+check("it starts from the account's equity now", abs(b["result"]["start"] - a.bot.status["equity"]) < 1e-6, f"{b['result']['start']} {a.bot.status['equity']}")
 check("the live bot was not touched by it", not a.bot.st.get("trades") and not [p for p in a.bot.ex.snapshot().positions])
 for bad, why in ((7, "already"), (10, "7, 14 or 30")):
     try:

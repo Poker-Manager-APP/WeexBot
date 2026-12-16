@@ -293,7 +293,7 @@ class App:
                 core.validate_settings({**copy.deepcopy(bot.S), "strategies": [s]})
             except ValueError as e:
                 raise ValueError(str(e).replace("settings problems:\n  - ", ""))
-        eq = ((bot.status or {}).get("account") or {}).get("equity") or bot.S["account"]["base_stake_usdt"]
+        eq = (bot.status or {}).get("equity") or bot.S["account"]["base_stake_usdt"]      # the account's equity now
         job = self._bt = {"running": True, "step": "getting candles", "progress": 0.0, "id": sid, "days": days, "name": s["name"], "result": None, "error": None}
         args = (copy.deepcopy(s), days, float(eq), copy.deepcopy(bot.S["guard"]), dict(self.cfg["fees"]))
         threading.Thread(target=self._bt_run, args=(job,) + args, daemon=True).start()
