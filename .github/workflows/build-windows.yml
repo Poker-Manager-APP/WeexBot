@@ -60,9 +60,16 @@ jobs:
           $s = New-Object Microsoft.PowerShell.Commands.WebRequestSession
           $h = @{ "X-TB" = "1" }
           Invoke-RestMethod http://127.0.0.1:8787/api/setup -Method Post -Body '{"password":"ci-password-123456"}' -ContentType "application/json" -Headers $h -WebSession $s | Out-Null
-          $r = Invoke-RestMethod http://127.0.0.1:8787/api/update -Method Post -Body '{"password":"ci-password-123456"}' -ContentType "application/json" -Headers $h -WebSession $s
-          "install answered: $($r.msg)"
+          try {
+            $r = Invoke-RestMethod http://127.0.0.1:8787/api/update -Method Post -Body '{"password":"ci-password-123456"}' -ContentType "application/json" -Headers $h -WebSession $s -TimeoutSec 120
+            "install answered: $($r.msg)"
+          } catch {
+            "install call: $($_.Exception.GetType().Name): $($_.Exception.Message) | $($_.ErrorDetails.Message)"
+          }
           Start-Sleep -Seconds 30
+          "--- bot.log"; Get-Content "$uh\bot.log" -ErrorAction SilentlyContinue | Select-Object -Last 25
+          "--- processes"; Get-Process WeexBot -ErrorAction SilentlyContinue | Format-Table Id, StartTime, Path -AutoSize | Out-String
+          "--- files"; Get-ChildItem $app | Format-Table Name, Length -AutoSize | Out-String
           if (-not $p.HasExited) { throw "the old version did not close" }
           $review = Invoke-RestMethod http://127.0.0.1:8787/review
           "review page answers, version $($review.version)"
