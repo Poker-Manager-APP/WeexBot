@@ -16,6 +16,8 @@ How it is protected
 import hashlib
 import hmac
 import json
+import sys
+import socket
 import os
 import secrets
 import threading
@@ -325,10 +327,22 @@ def make_handler(app, auth):
     return H
 
 
+class _Server(ThreadingHTTPServer):
+    """On Windows a plain server may bind a port another program already holds (SO_REUSEADDR works differently there),
+    so a second copy of the bot, or a new version started during an update, would run beside the first. Here the port
+    is taken exclusively: a second copy gets "port in use" and the update waits for the old version to let go."""
+    allow_reuse_address = sys.platform != "win32"
+
+    def server_bind(self):
+        if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
 def serve(app, host, port, session_hours=168):
     """Starts the server on a background thread and returns it."""
     auth = Auth(app.vault.check_password, app.vault.secret, session_hours)
-    srv = ThreadingHTTPServer((host, int(port)), make_handler(app, auth))
+    srv = _Server((host, int(port)), make_handler(app, auth))
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv

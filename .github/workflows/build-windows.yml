@@ -37,7 +37,8 @@ jobs:
           Start-Sleep -Seconds 25
           $r = Invoke-WebRequest http://127.0.0.1:8787/ -UseBasicParsing
           if ($r.StatusCode -ne 200 -or $r.Content -notmatch "app.js") { throw "the program did not serve its page" }
-          Stop-Process -Id $p.Id -Force
+          Stop-Process -Name WeexBot -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 3
           Get-Content "$env:RUNNER_TEMP\tb\bot.log" -ErrorAction SilentlyContinue
       - uses: actions/upload-artifact@v4
         with:
@@ -57,6 +58,9 @@ jobs:
           $srv = Start-Process python -ArgumentList "tests/fake_release.py", "dist\WeexBot.exe", "8790" -PassThru
           $p = Start-Process "$app\WeexBot.exe" -ArgumentList "--quiet", "--no-tray", "--home", $uh -PassThru
           Start-Sleep -Seconds 20
+          $q = Start-Process "$app\WeexBot.exe" -ArgumentList "--quiet", "--no-tray", "--home", $uh -PassThru
+          Start-Sleep -Seconds 15
+          if (-not $q.HasExited) { throw "a second copy kept running beside the first: the port is not taken exclusively" }
           $s = New-Object Microsoft.PowerShell.Commands.WebRequestSession
           $h = @{ "X-TB" = "1" }
           Invoke-RestMethod http://127.0.0.1:8787/api/setup -Method Post -Body '{"password":"ci-password-123456"}' -ContentType "application/json" -Headers $h -WebSession $s | Out-Null
