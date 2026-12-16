@@ -45,6 +45,33 @@ jobs:
       - name: Checksum
         shell: pwsh
         run: (Get-FileHash dist\WeexBot.exe -Algorithm SHA256).Hash.ToLower() + "  WeexBot.exe" | Out-File -Encoding ascii -NoNewline dist\WeexBot.exe.sha256
+      - name: A real one-tap update, end to end
+        shell: pwsh
+        run: |
+          $app = "$env:RUNNER_TEMP\app"; $uh = "$env:RUNNER_TEMP\uhome"
+          New-Item -ItemType Directory -Force $app, $uh | Out-Null
+          Copy-Item dist\WeexBot.exe "$app\WeexBot.exe"
+          $srv = Start-Process python -ArgumentList "tests/fake_release.py", "dist\WeexBot.exe", "8790" -PassThru
+          $env:WEEXBOT_UPDATE_API = "http://127.0.0.1:8790"
+          $p = Start-Process "$app\WeexBot.exe" -ArgumentList "--quiet", "--no-tray", "--home", $uh -PassThru
+          Start-Sleep -Seconds 20
+          $s = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+          $h = @{ "X-TB" = "1" }
+          Invoke-RestMethod http://127.0.0.1:8787/api/setup -Method Post -Body '{"password":"ci-password-123456"}' -ContentType "application/json" -Headers $h -WebSession $s | Out-Null
+          $r = Invoke-RestMethod http://127.0.0.1:8787/api/update -Method Post -Body '{"password":"ci-password-123456"}' -ContentType "application/json" -Headers $h -WebSession $s
+          "install answered: $($r.msg)"
+          Start-Sleep -Seconds 30
+          if (-not $p.HasExited) { throw "the old version did not close" }
+          $review = Invoke-RestMethod http://127.0.0.1:8787/review
+          "review page answers, version $($review.version)"
+          $new = Get-Process WeexBot -ErrorAction SilentlyContinue
+          if (-not $new) { throw "the new version is not running" }
+          Start-Sleep -Seconds 10
+          if (Test-Path "$app\WeexBot.exe.old") { throw "WeexBot.exe.old was not removed" }
+          Get-Content "$uh\bot.log" -ErrorAction SilentlyContinue | Select-Object -Last 15
+          if (-not (Select-String -Path "$uh\bot.log" -Pattern "updated: now running" -Quiet)) { throw "the new version did not report itself" }
+          Stop-Process -Name WeexBot -Force -ErrorAction SilentlyContinue
+          Stop-Process -Id $srv.Id -Force -ErrorAction SilentlyContinue
       - name: Check the version number matches the tag
         if: github.event_name == 'release'
         shell: pwsh

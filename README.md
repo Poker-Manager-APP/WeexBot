@@ -1,4 +1,4 @@
-# Trading bot v2.25 (WEEX)
+# Trading bot v2.26 (WEEX)
 
 A trading bot that runs on your own computer and a control app you open on your phone or desktop.
 
@@ -11,6 +11,7 @@ A trading bot that runs on your own computer and a control app you open on your 
 - **Top 10 coins by volume** with an On/Off button each, and fast (5-minute) settings on every signal strategy. See section 4.
 - **Signal ladder** (new in v2.6): enters long or short when the fast signals agree, with the TP and the next DCA order resting on the exchange as limit orders, sized by each coin's volatility. See section 4.
 - **Review page** (new in v2.6): one read-only address with everything the bot has done, for a second pair of eyes. See section 8b.
+- **New in v2.26**: Install (one-tap update) no longer uses a script or a window. The running WeexBot.exe is renamed WeexBot.exe.old (Windows allows that), the checked new version is copied in under its name and started; it waits for the old one to close (ending it after 30 seconds if it is still there), starts, deletes WeexBot.exe.old and sends a phone alert "updated: the bot is running v...". Every build now tests a real update on Windows before the version is published. (v2.23 to v2.25 could hang on a black "find" window: install v2.26 by hand once.)
 - **New in v2.25**: the bot asks WEEX for **isolated margin, combined mode** when it sets up a pair. In separated mode WEEX keeps every fill as its own position, so a TP or close order for the whole size is refused ("-1140 Parameter validation failed"). If WEEX still shows a pair as separated, the bot sends one alert naming the pair (again after 6 hours if it is still separated) and reads the separate positions as one.
 - **New in v2.24**: updates come from `Poker-Manager-APP/WeexBot` without setting anything: Settings > Program version > Check for update works out of the box.
 - **New in v2.23**: two changes.

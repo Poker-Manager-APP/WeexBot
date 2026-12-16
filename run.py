@@ -17,7 +17,7 @@ import webbrowser
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from tb import desktop
+from tb import desktop, update, __version__
 from tb.app import App
 
 
@@ -33,11 +33,19 @@ def load_env(path):
 
 
 def main():
+    if len(sys.argv) > 2 and sys.argv[1] == "--finish-update":          # second half of an update: see tb/update.py
+        from tb import update
+        target, pids = sys.argv[2], [int(x) for x in sys.argv[3].split(",") if x.strip().isdigit()]
+        log = sys.argv[sys.argv.index("--log") + 1] if "--log" in sys.argv else os.devnull
+        rest = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+        update.finish(target, pids, rest, log)
+        return
     ap = argparse.ArgumentParser()
     ap.add_argument("--home", help="settings folder (default: next to run.py, or %%LOCALAPPDATA%%\\ToobitBot for the packaged program)")
     ap.add_argument("--once", action="store_true", help="one pass, print the status, exit")
     ap.add_argument("--quiet", action="store_true", help="do not open the browser (used when starting with Windows)")
     ap.add_argument("--no-tray", action="store_true", help="no icon by the clock")
+    ap.add_argument("--after-update", metavar="PID", help=argparse.SUPPRESS)        # started by the old version after a one-tap update
     ap.add_argument("--forget-password", action="store_true", help="forget the app password (keys are kept), then exit; create a new one in the app")
     a = ap.parse_args()
     home = desktop.home(a.home)
@@ -61,7 +69,7 @@ def main():
         return
 
     try:
-        d = app.serve()
+        d = update.after_update(app.serve, a.after_update) if a.after_update else app.serve()
     except OSError:                                    # the port is taken: the bot is already running, so just show it
         port = 8787
         try:
@@ -81,6 +89,17 @@ def main():
         print("! The app is reachable from other devices over plain http. Keys and the mode can only be changed on this computer or over https.")
     worker = threading.Thread(target=app.run, daemon=True)
     worker.start()
+    update.tidy()
+    if a.after_update:
+        print(f"updated: now running v{__version__}")
+
+        def tell():
+            for _ in range(120):                       # once the bot is running, say so on the phone
+                if app.bot is not None:
+                    app.submit("note", {"msg": f"updated: the bot is running v{__version__}", "alert": True}, wait=0)
+                    return
+                time.sleep(1)
+        threading.Thread(target=tell, daemon=True).start()
     if not a.quiet and (desktop.frozen() or not app.vault.has_password()):
         webbrowser.open(url)
     desktop.refresh_autostart()

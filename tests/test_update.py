@@ -60,36 +60,85 @@ for repo, get, why in (("", github(), "no update source"), ("not a repo", github
     except ValueError as e:
         check(f"refused: {why}", why in str(e), str(e))
 
-# ---- the install
+# ---- the install: the running file is set aside, the new one copied in and started with --after-update
 home = tempfile.mkdtemp()
 exe = os.path.join(home, "dist", "WeexBot.exe")
 os.makedirs(os.path.dirname(exe))
 open(exe, "wb").write(b"old program")
 started = []
-v = update.install("me/WeexBot", home, github(), launch=started.append, exe_path=exe, pid=4242, args=["--home", r"C:\Users\D\bot"])
-bat = os.path.join(home, "update", "swap.bat")
-text = open(bat).read()
-check("install: the new file is downloaded, checked and saved next to the settings; the running program is not touched yet",
-      v == "9.1" and open(os.path.join(home, "update", "WeexBot_new.exe"), "rb").read() == NEW and open(exe, "rb").read() == b"old program")
-check("the swap script waits for this program to close, copies the new file over it, and starts it with the same arguments",
-      'PID eq 4242' in text and f'copy /y "{os.path.join(home, "update", "WeexBot_new.exe")}" "{exe}"' in text
-      and f'start "" "{exe}" --quiet "--home" "C:\\Users\\D\\bot"' in text and started == [bat])
-check("the swap script uses Windows line endings", b"\r\n" in open(bat, "rb").read())
+v = update.install("me/WeexBot", home, github(), launch=started.append, exe_path=exe, pid=4242, args=["--quiet", "--home", r"C:\Users\D\bot", "--after-update", "77"])
+check("install: the running file is renamed WeexBot.exe.old and the checked new one takes its name",
+      v == "9.1" and open(exe, "rb").read() == NEW and open(exe + ".old", "rb").read() == b"old program"
+      and not os.path.exists(os.path.join(home, "update", "WeexBot_new.exe")))
+check("the new version is started with this program's id and the same arguments (no script, no window)",
+      started == [[exe, "--quiet", "--after-update", "4242", "--home", r"C:\Users\D\bot"]], str(started))
+open(exe, "wb").write(b"old program")
+os.remove(exe + ".old")
 for get, why in ((github(sha="0" * 64), "does not match"), (github(exe=NEW + b"x"), "does not match"), (github(sha="junk"), "does not match"),
                  (github(assets=False), "has no WeexBot.exe"), (github(tag="v" + __version__), "already have the latest")):
     started.clear()
-    os.remove(bat)
     try:
         update.install("me/WeexBot", home, get, launch=started.append, exe_path=exe, pid=1)
         check(f"install refused: {why}", False)
     except ValueError as e:
-        check(f"install refused, nothing started: {why}", why in str(e) and not started and not os.path.exists(bat) and open(exe, "rb").read() == b"old program", str(e))
-    open(bat, "w").close()
+        check(f"install refused, nothing started or changed: {why}", why in str(e) and not started and open(exe, "rb").read() == b"old program"
+              and not os.path.exists(exe + ".old"), str(e))
+
+
+def no_copy(a, b):
+    raise PermissionError("in use")
+
+
+started.clear()
+try:
+    update.install("me/WeexBot", home, github(), launch=started.append, exe_path=exe, pid=1, copy=no_copy)
+    check("if the new file cannot be copied in, the old one is put back", False)
+except ValueError as e:
+    check("if the new file cannot be copied in, the old one is put back and nothing starts", "nothing was changed" in str(e) and not started
+          and open(exe, "rb").read() == b"old program" and not os.path.exists(exe + ".old"), str(e))
 try:
     update.install("me/WeexBot", home, github(), launch=started.append)
     check("run with Python, the program does not try to replace itself", False)
 except ValueError as e:
     check("run with Python, the program does not try to replace itself", "only the packaged program" in str(e))
+
+# ---- the new version's first start
+t, killed, tries = [0.0], [], []
+
+
+def serve():
+    tries.append(t[0])
+    if t[0] < 35:
+        raise OSError("port in use")
+    return {"port": 8787}
+
+
+def tick(s):
+    t[0] += s
+
+
+r = update.after_update(serve, "4242", kill=killed.append, wait=tick, clock=lambda: t[0])
+check("after an update: it waits for the old version to let go of the port, ends it after 30 s, then starts",
+      r == {"port": 8787} and killed == [4242] and 30 < t[0] < 40, f"{killed} {t[0]}")
+t[0], killed = [0.0][0], []
+t = [0.0]
+r = update.after_update(lambda: {"port": 1}, "4242", kill=killed.append, wait=tick, clock=lambda: t[0])
+check("when the port is already free it starts at once and ends nothing", r == {"port": 1} and killed == [])
+t = [0.0]
+
+
+def never():
+    raise OSError("taken")
+
+
+try:
+    update.after_update(never, "1", kill=lambda p: None, wait=tick, clock=lambda: t[0])
+    check("a port that never frees gives up after 90 s", False)
+except OSError:
+    check("a port that never frees gives up after 90 s", 90 < t[0] < 93)
+src = open(os.path.join(ROOT, "run.py")).read()
+check("the program reads --after-update and announces the new version once the bot runs", "--after-update" in src and "update.after_update(app.serve" in src
+      and "update.tidy()" in src and '"alert": True' in src)
 
 # ---- the update source in the app's settings
 app = App(tempfile.mkdtemp(), os.path.join(ROOT, "config.example.toml"), env={}, sealer=vault.Plain())

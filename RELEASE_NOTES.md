@@ -1,1 +1,1 @@
-v2.25: pairs are set to isolated margin, combined mode (separated mode made WEEX refuse the TP order with -1140). An alert names any pair WEEX still holds as separated positions.
+v2.26: Install replaces the program without a script or window, waits for the old version to close, and alerts your phone when the new one runs. Each build tests a real update on Windows before it is published. From v2.23-v2.25, install this one by hand once.
