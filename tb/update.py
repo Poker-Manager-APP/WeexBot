@@ -21,7 +21,7 @@ from . import __version__
 
 API = "https://api.github.com/repos/{repo}/releases/latest"
 EXE, SUM = "WeexBot.exe", "WeexBot.exe.sha256"
-DEFAULT_REPO = ""                     # set once the repository exists; Settings > Program version can name another
+DEFAULT_REPO = "Poker-Manager-APP/WeexBot"     # where new versions are published; Settings > Program version can name another
 
 
 def _ver(tag):

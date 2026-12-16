@@ -1,4 +1,4 @@
-# Trading bot v2.23 (WEEX)
+# Trading bot v2.24 (WEEX)
 
 A trading bot that runs on your own computer and a control app you open on your phone or desktop.
 
@@ -11,6 +11,7 @@ A trading bot that runs on your own computer and a control app you open on your 
 - **Top 10 coins by volume** with an On/Off button each, and fast (5-minute) settings on every signal strategy. See section 4.
 - **Signal ladder** (new in v2.6): enters long or short when the fast signals agree, with the TP and the next DCA order resting on the exchange as limit orders, sized by each coin's volatility. See section 4.
 - **Review page** (new in v2.6): one read-only address with everything the bot has done, for a second pair of eyes. See section 8b.
+- **New in v2.24**: updates come from `Poker-Manager-APP/WeexBot` without setting anything: Settings > Program version > Check for update works out of the box.
 - **New in v2.23**: two changes.
   - **Review page without a password, on the bot's computer only.** `http://localhost:8787/review` shows everything the bot knows: positions, orders, every strategy's settings and state, and the full log with the exchange's exact answers. It is read-only and holds no keys. Through the tunnel or from another device it still needs the sign-in. This is the page Claude reads through your Chrome.
   - **One-tap updates.** Settings > Program version > Check for update. When a newer version is published, Install downloads the new WeexBot.exe, checks it against the release's SHA-256 file, closes the bot and starts it again with the new version (about half a minute; orders on WEEX stay where they are). It asks for your app password. The versions come from the GitHub repository set under "Update source"; whatever that repository publishes runs on this computer, so it should be one only you control. Run with Python, updates are still installed by unzipping.

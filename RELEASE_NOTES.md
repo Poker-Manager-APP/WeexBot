@@ -1,1 +1,1 @@
-v2.23: a read-only review page (no password, on the bot's own computer only) and one-tap updates from Settings > Program version. Includes v2.22: WEEX close orders sent like the WEEX app (no reduce-only flag), Toobit removed.
+v2.24: one-tap updates work out of the box (update source Poker-Manager-APP/WeexBot). Includes v2.23 (read-only review page on the bot's computer, Install button for updates) and v2.22 (WEEX close orders without the reduce-only flag, Toobit removed).

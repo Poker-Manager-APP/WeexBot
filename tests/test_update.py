@@ -46,7 +46,7 @@ def github(tag="v9.1", exe=NEW, sha=SHA, assets=True, fail=False):
 
 
 # ---- the check
-check("the program knows its version", __version__ == "2.23")
+check("the program knows its version", update._ver(__version__) >= (2, 24))
 check("versions compare as numbers", update._ver("v2.10") > update._ver("2.9") and update._ver("v2.23") == (2, 23) and update._ver("latest") == ())
 r = update.check("me/WeexBot", github())
 check("a newer release is found, with its notes and files", r["newer"] and r["latest"] == "9.1" and r["notes"] == "what changed" and r["exe"] and r["sum"])
