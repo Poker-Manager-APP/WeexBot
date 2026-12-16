@@ -64,7 +64,7 @@ check("profit after fees above the minimum: the long is closed at market and its
 check("it is filed as reversed, at the profit that was estimated", t["how"] == "reversed" and t["live"] and abs(t["usdt"] - est) < 1e-6 and t["usdt"] > 2, f"{t['usdt']:.3f} vs {est:.3f}")
 gain = ex.snapshot().wallet - w0 - first * 0.00055                               # what the wallet made on the trade, entry fee included
 check("the wallet made at least that much (the estimate counts the taker fee both ways and a slippage allowance)", gain > 2 and 0 <= gain - t["usdt"] < 1.5, f"{gain:.3f} vs {t['usdt']:.3f}")
-check("an alert says what happened", any("signals now point down" in m and "in profit after fees" in m for k, m in alerts), str(alerts[-2:])[:300])
+check("an alert says what happened", any("the signals turned (5/7 signals down)" in m and "in profit after fees" in m for k, m in alerts), str(alerts[-2:])[:300])
 step(bot, feed); step(bot, feed)
 p1 = pos(ex)
 check("the short then opens the normal way: the first order's amount, with its TP and DCA orders",

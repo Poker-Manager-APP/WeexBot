@@ -16,6 +16,7 @@ import json
 import math
 import os
 import queue
+import re
 import secrets
 import threading
 import time
@@ -39,7 +40,12 @@ STRATEGY = {"id": "", "name": "BTC trend", "enabled": True, "trade": True, "symb
             "fast_agree": 5, "vol_target": 4.0, "vol_step": 4.0, "same_dir_wait": 60,
             "flip_on": False, "flip_min_usdt": 10.0,
             "dca_one": True,                                    # only the next DCA order rests on the exchange; the one after it goes out when that fills
-            "tp_auto": False, "vol_target_min": 1.0}        # the TP slides between this and vol_target with the day's volatility       # reverse an open trade when the signals turn, once it is this far in profit after fees
+            "tp_auto": False, "vol_target_min": 1.0,
+            "range_filter": 0.0,                                # no long in the top this-share of the 24 h range, no short in the bottom
+            "max_loss_pct": 0.0,                                # close a trade once its loss after fees reaches this share of its margin budget
+            "rr_zone": 0.2, "rr_rsi": 35.0,                     # range reversal: how near the bottom / top of the day, and the RSI level
+            "grid_mode": "neutral", "grid_auto": True, "grid_hours": 48, "grid_low": 0.0, "grid_high": 0.0, "grid_count": 20,
+            "grid_spacing": "geometric", "grid_exit": "pause", "grid_trend_pause": True}        # the TP slides between this and vol_target with the day's volatility       # reverse an open trade when the signals turn, once it is this far in profit after fees
 # What the control app shows for each strategy type. "tested" is the result of my own tests, stated plainly.
 KIND_INFO = {
     "ema_trend": {"label": "Trend (EMA cross)", "fields": ["timeframe", "fast", "slow"],
@@ -124,7 +130,8 @@ KIND_INFO = {
                "leverage_note": "Balanced ladder by leverage (liquidated in 2014-22 · average 2014-22 / 2023-24 / 2025-26): 3x 0% · +0.7 / +1.7 / +2.1%.  "
                                 "5x 2% · +0.2 / +2.1 / +3.4%.  10x 7% · 0.0 / +3.3 / +6.9%.  20x 16% · -0.9 / +9.5 / +0.9%."},
     "signal_ladder": {"label": "Signal ladder (DCA, long or short)",
-                      "fields": ["fast_agree", "vol_target", "tp_auto", "vol_target_min", "vol_step", "ladder_adds", "ladder_mult", "dca_one", "ladder_hours", "same_dir_wait", "flip_on", "flip_min_usdt"],
+                      "fields": ["fast_agree", "vol_target", "tp_auto", "vol_target_min", "vol_step", "ladder_adds", "ladder_mult", "dca_one", "ladder_hours", "same_dir_wait", "flip_on", "flip_min_usdt",
+                                 "range_filter", "max_loss_pct"],
                       "common": ["name", "symbol", "risk_pct", "exchange_leverage", "long_only", "min_buy_pct", "flow_window"],
                       "about": "Watches seven fast signals (EMA trend on 5m, 15m and 1h; MACD, breakout, RSI and BOLL on 15m). "
                                "When enough of them point the same way it opens that side at market price, places the TP order and the next DCA order "
@@ -160,6 +167,56 @@ KIND_INFO = {
                                 "ladder_mult": ["DCA size multiplier", "Size of each DCA order compared with the one before. 1 = same size, 2 = double each time"],
                                 "ladder_hours": ["Max holding time", "Hours. A trade still open after this is closed at market price. 720 = 30 days"],
                                 "long_only": ["Long only", "on = it only opens longs. Off = it also opens shorts when the signals point down"]}},
+    "range_reversal": {"label": "Range reversal (buy low, sell high in a range)",
+                       "fields": ["rr_zone", "rr_rsi", "vol_target", "tp_auto", "vol_target_min", "vol_step", "ladder_adds", "ladder_mult", "dca_one", "ladder_hours",
+                                  "same_dir_wait", "flip_on", "flip_min_usdt", "max_loss_pct"],
+                       "common": ["name", "symbol", "risk_pct", "exchange_leverage", "long_only", "min_buy_pct", "flow_window"],
+                       "about": "For a market moving sideways. Opens a long when three things agree: the price is near the bottom of its last 24 hours, "
+                                "RSI on the 15-minute chart says it has fallen hard (oversold), and the last 15-minute candle closed at or below the lower "
+                                "Bollinger Band. A short is the mirror image at the top. After that it trades exactly like the Signal ladder: TP and DCA "
+                                "orders on the exchange, sized by the pair's own volatility.",
+                       "tested": "Not tested over years like the other types. Use Backtest on its card to see how it did on the last 7 to 30 days.",
+                       "presets": [
+                           {"label": "Standard: bottom/top 20% of the day, RSI 35/65, TP 4 units, 4 DCA orders, 5x",
+                            "fields": {"rr_zone": 0.2, "rr_rsi": 35.0, "vol_target": 4.0, "vol_step": 4.0, "ladder_adds": 4, "ladder_mult": 1.0, "ladder_hours": 720,
+                                       "same_dir_wait": 60, "exchange_leverage": 5, "risk_pct": 0.05, "long_only": False}},
+                           {"label": "Pickier: bottom/top 10%, RSI 30/70, TP 4 units, 4 DCA orders, 5x",
+                            "fields": {"rr_zone": 0.1, "rr_rsi": 30.0, "vol_target": 4.0, "vol_step": 4.0, "ladder_adds": 4, "ladder_mult": 1.0, "ladder_hours": 720,
+                                       "same_dir_wait": 60, "exchange_leverage": 5, "risk_pct": 0.05, "long_only": False}},
+                           {"label": "Quick TP: bottom/top 20%, RSI 35/65, TP 2 units, 3 DCA orders, 5x",
+                            "fields": {"rr_zone": 0.2, "rr_rsi": 35.0, "vol_target": 2.0, "vol_step": 4.0, "ladder_adds": 3, "ladder_mult": 1.0, "ladder_hours": 720,
+                                       "same_dir_wait": 30, "exchange_leverage": 5, "risk_pct": 0.05, "long_only": False}}],
+                       "presets_note": "Starting points, not tested results. Tap one to fill the form, then Backtest it.",
+                       "hints": {"risk_pct": ["Margin budget per trade", "Share of your account set aside for one trade: the first order and all its DCA orders together. It is the most that trade can lose. "
+                                                                          "This x leverage x the number of pairs has to fit under the max size of all positions in Settings"],
+                                "exchange_leverage": ["Max leverage", "1 to 20. Higher = a bigger position from the same margin, and a liq. price closer to your entry. On a jumpy pair the bot uses less: only as much as lets every DCA order fill before the liq. price"],
+                                "ladder_adds": ["Max DCA orders", "How many times the bot may add to a trade that is going against you. 0 = it never adds"],
+                                "ladder_mult": ["DCA size multiplier", "Size of each DCA order compared with the one before. 1 = same size, 2 = double each time"],
+                                "ladder_hours": ["Max holding time", "Hours. A trade still open after this is closed at market price. 720 = 30 days"],
+                                "long_only": ["Long only", "on = it only opens longs. Off = it also opens shorts"]}},
+    "grid": {"label": "Grid (sideways markets)",
+             "fields": ["grid_mode", "grid_auto", "grid_hours", "grid_low", "grid_high", "grid_count", "grid_spacing", "grid_exit", "grid_trend_pause", "cooldown_minutes"],
+             "common": ["name", "symbol", "risk_pct", "exchange_leverage"],
+             "about": "Splits a price range into steps (grids) and keeps a limit order on each step: buy orders below the price and sell orders "
+                      "above it. Each time the price drops one step and comes back up, a buy and a sell fill and the grid earns that step, less "
+                      "the maker fees. It earns while the price goes up and down inside the range; if the price leaves the range it stops "
+                      "earning, and holds what it bought (or sold short) on the way.",
+             "tested": "Not tested over years like the other types. Use Backtest on its card to see how it did on the last 7 to 30 days.",
+             "presets": [
+                 {"label": "Neutral grid, auto range from the last 48 h, 20 grids, 3x",
+                  "fields": {"grid_mode": "neutral", "grid_auto": True, "grid_hours": 48, "grid_count": 20, "grid_spacing": "geometric", "grid_exit": "close",
+                             "grid_trend_pause": False, "cooldown_minutes": 60, "exchange_leverage": 3, "risk_pct": 0.1}},
+                 {"label": "Grid that pauses in a trend: neutral, 48 h, 20 grids, 3x",
+                  "fields": {"grid_mode": "neutral", "grid_auto": True, "grid_hours": 48, "grid_count": 20, "grid_spacing": "geometric", "grid_exit": "pause",
+                             "grid_trend_pause": True, "cooldown_minutes": 60, "exchange_leverage": 3, "risk_pct": 0.1}},
+                 {"label": "Long grid for a range that leans up: 72 h, 15 grids, 2x",
+                  "fields": {"grid_mode": "long", "grid_auto": True, "grid_hours": 72, "grid_count": 15, "grid_spacing": "geometric", "grid_exit": "pause",
+                             "grid_trend_pause": True, "cooldown_minutes": 60, "exchange_leverage": 2, "risk_pct": 0.1}}],
+             "presets_note": "Starting points, not tested results. Tap one to fill the form, then Backtest it.",
+             "hints": {"risk_pct": ["Margin budget for the grid", "Share of your account set aside for the whole grid, all its orders together. It is the most the grid can lose"],
+                       "exchange_leverage": ["Max leverage", "1 to 20. Higher = bigger orders from the same margin, and a liq. price closer. The bot uses less "
+                                                             "if needed, so a grid that has bought all the way down (or sold all the way up) is not liquidated before the end of its range"],
+                       "cooldown_minutes": ["Wait before a new range", "Minutes. After the grid closes because the price left the range, an auto-range grid waits this long, then starts on a new range"]}},
     "ai": {"label": "AI decision (Claude)", "fields": ["ai_model", "ai_minutes", "ai_min_confidence"],
            "about": "Sends recent market data to the Claude API at each interval and holds the position it answers with.",
            "tested": "Cannot be backtested: the model has already seen past prices. The scoreboard is its only evidence."},
@@ -202,6 +259,34 @@ FIELD_INFO = {                                       # label, type, and one plai
     "same_dir_wait": ("Cooldown for the same side", "int", "Minutes to wait after a position closes before opening the same side (long or short) again. The other side can open right away. 0 = no wait"),
     "dca_one": ("One DCA order at a time", "bool", "on = only the next DCA order waits on the exchange, so the others do not hold your available balance. "
                                                    "The bot places the one after it when that one fills. Off = all DCA orders wait on the exchange from the start"),
+    "range_filter": ("Range filter", "pct", "0 = off. 20 = no long while the price is in the top 20% of its last 24 hours, and no short while it is in the bottom 20%. "
+                                            "The 24-hour range runs from the lowest to the highest 15-minute close"),
+    "max_loss_pct": ("Max loss per trade", "pct", "0 = off. 50 = close the trade at market price once its loss after fees reaches 50% of its margin budget. "
+                                                  "Counted on the whole trade, DCA orders included"),
+    "rr_zone": ("Buy and sell zone", "pct", "How near the bottom of its last 24 hours the price must be for a long (or the top, for a short). "
+                                          "20 = the bottom or top 20% of the day's range"),
+    "rr_rsi": ("RSI level", "num", "RSI (Relative Strength Index) shows how hard the price has moved lately, from 0 to 100. Below about 30-35 it has fallen hard "
+                                   "(oversold); above about 65-70 it has risen hard (overbought). A long needs RSI at or below this number, a short at or above "
+                                   "100 minus it. 35 = long at 35 or less, short at 65 or more"),
+    "grid_mode": ("Direction", "choice", "Neutral = buy orders below the price and sell (short) orders above it, so it earns both ways in a range. "
+                                         "Long = it only buys, and sells each buy one step higher; it starts by buying the part of the range above the price. "
+                                         "Short = the mirror: it only sells short, and buys each back one step lower"),
+    "grid_auto": ("Auto range", "bool", "on = the bot sets the lowest and highest price from the last hours set below, and sets a new range each time the grid "
+                                        "starts again. Off = you set the two prices yourself"),
+    "grid_hours": ("Auto range from the last", "int", "Hours. The range runs from the lowest to the highest 15-minute close in this time. 48 = the last two days"),
+    "grid_low": ("Lowest price", "num", "The bottom of the range: the lowest buy order. Used when Auto range is off"),
+    "grid_high": ("Highest price", "num", "The top of the range: the highest sell order. Used when Auto range is off"),
+    "grid_count": ("Number of grids", "int", "How many steps the range is split into, 2 to 100. More grids = smaller steps: more trades, each earning less. "
+                                             "Each step has to be wider than the fees: the card shows what one step earns after fees"),
+    "grid_spacing": ("Spacing", "choice", "Arithmetic = the same price gap between every step (for example every 100 USDT). Geometric = the same % gap between every step "
+                                          "(for example every 0.5%), so the steps are wider in price at the top of the range. Geometric suits a wide range; on a narrow one "
+                                          "the two are almost the same"),
+    "grid_exit": ("If the price leaves the range", "choice", "Pause = cancel the grid's orders, keep what it holds, and start again when the price comes back into the range. "
+                                                             "Close = cancel the orders and close what it holds at market price; with Auto range a new grid starts on a new range "
+                                                             "after the wait below. Keep = leave the orders and the position as they are"),
+    "grid_trend_pause": ("Pause in a trend", "bool", "on = no new buy (or short) orders while the price breaks out of its Bollinger Bands on the 15-minute chart, "
+                                                     "which is how a strong move usually starts. Orders that take profit stay on the exchange. It starts again when the price "
+                                                     "settles back inside the bands"),
     "flip_on": ("Reverse when the signals turn", "bool", "on = when the signals turn the other way and the open trade is in profit, the bot closes it "
                                                          "at market price and opens the other side with the first order's amount"),
     "flip_min_usdt": ("Min. profit to reverse (USDT)", "num", "The trade's profit after fees must be above this. Fees counted: what was paid to open it and the taker fee to close it"),
@@ -225,8 +310,9 @@ FIELD_INFO = {                                       # label, type, and one plai
                                                 "Used when you set the leverage yourself"),
 }
 CANDLE_KINDS = strat.SIGNALS + ("confluence",)
-LADDERS = ("ladder", "signal_ladder")                 # sized as money for a whole ladder x leverage, not as x the account
-NO_RESET = {"name", "enabled", "trade", "leverage", "exchange_leverage", "outage_stop_pct", "refresh_seconds", "cooldown_minutes", "same_dir_wait", "flip_on", "flip_min_usdt", "tp_auto", "vol_target_min", "dca_one"}
+SLAD = ("signal_ladder", "range_reversal")            # run by the signal ladder engine: one trade at a time, TP and DCA orders
+LADDERS = ("ladder",) + SLAD + ("grid",)              # sized as money for a whole trade (or grid) x leverage, not as x the account
+NO_RESET = {"name", "enabled", "trade", "leverage", "exchange_leverage", "outage_stop_pct", "refresh_seconds", "cooldown_minutes", "same_dir_wait", "flip_on", "flip_min_usdt", "tp_auto", "vol_target_min", "dca_one", "range_filter", "max_loss_pct"}
 DEFAULTS = {
     "mode": "paper",                     # paper | dry_run | live
     "poll_seconds": 30,
@@ -238,10 +324,11 @@ DEFAULTS = {
     "bank": {"destination": "spot", "coin": "USDC", "network": "SOL", "address": "", "min_withdraw": 20.0, "min_bank_usdt": 10.0},
     "lock_hours": 0,
     "dashboard": {"host": "127.0.0.1", "port": 8787, "key": "", "password": "", "session_hours": 168},
-    "alerts": {"ntfy_topic": "", "heartbeat_url": ""},
+    "alerts": {"ntfy_topic": "", "heartbeat_url": "", "app_url": "", "daily_report": "21:00"},
     "fees": {"taker": 0.0005, "maker": 0.0002, "slippage": 0.0002, "funding_per_day": 0.0003},   # used by paper mode and the scoreboard
 }
 KINDS = tuple(KIND_INFO)
+GRID_MODES, GRID_EXITS = ("neutral", "long", "short"), ("pause", "close", "keep")
 TIMEFRAMES = ("5m", "15m", "30m", "1h", "4h", "1d")
 
 
@@ -251,7 +338,7 @@ def _pair(sym):
 
 
 # how a trade ended and why the account was closed out, in the words the app and the alerts use
-HOW_WORDS = {"reversed": "signals turned, reversing", "target": "TP", "sale": "TP", "stop": "SL", "liquidated": "liquidation", "time limit": "max holding time", "closed by hand": "manual close",
+HOW_WORDS = {"max loss": "max loss per trade", "grid": "grid stopped", "reversed": "signals turned, reversing", "target": "TP", "sale": "TP", "stop": "SL", "liquidated": "liquidation", "time limit": "max holding time", "closed by hand": "manual close",
              "closed outside the bot": "closed on the exchange", "closed outside the ladder": "closed on the exchange", "closed at the goal": "account TP",
              "closed at the floor": "trailing stop", "closed at the cash-out": "take profit now"}
 WHY_WORDS = {"goal": "account TP", "floor": "trailing stop", "manual": "manual"}
@@ -266,6 +353,9 @@ def meta():
     fields["size_mode"]["choices"] = list(SIZE_MODES)
     fields["flow_window"]["choices"] = list(mkt.WINDOWS)
     fields["ai_model"]["choices"] = list(aimod.MODELS)
+    fields["grid_mode"].update(choices=list(GRID_MODES), labels={"neutral": "Neutral (both ways)", "long": "Long (buy low, sell higher)", "short": "Short (sell high, buy back lower)"})
+    fields["grid_spacing"].update(choices=["geometric", "arithmetic"], labels={"geometric": "Geometric (same % gap)", "arithmetic": "Arithmetic (same price gap)"})
+    fields["grid_exit"].update(choices=list(GRID_EXITS), labels={"pause": "Pause until it comes back", "close": "Close and start a new range", "keep": "Keep everything as it is"})
     return {"kinds": KIND_INFO, "common": COMMON_FIELDS, "fields": fields}
 TOP_N, TOP_EVERY = 10, 600      # the top-volume list: how many coins, and how often it is refreshed (seconds)
 ORDERS_EVERY = 15               # seconds between reads of the open orders shown in the app
@@ -393,9 +483,9 @@ def validate_settings(S):
                 problems.append(f"{n}: 0 to 8 DCA orders, size multiplier 1x to 3x, max holding time 1 to 720 hours")
             if s["risk_pct"] * s["exchange_leverage"] > g["max_position_leverage"] + 1e-9:
                 problems.append(f"{n}: the whole trade would be {s['risk_pct'] * s['exchange_leverage']:.2f}x equity, above the max position size per pair")
-        if s["kind"] == "signal_ladder":
+        if s["kind"] in SLAD:
             if not 0 <= s["same_dir_wait"] <= 10080:
-                errs.append(f"{w}: the wait before re-entering the same direction is 0 to 10080 minutes")
+                problems.append(f"{n}: the cooldown for the same side is 0 to 10080 minutes")
             if s["flip_min_usdt"] < 0:
                 problems.append(f"{n}: the min. profit to reverse cannot be below 0")
             if s["tp_auto"] and not 0.25 <= s["vol_target_min"] <= s["vol_target"]:
@@ -406,6 +496,23 @@ def validate_settings(S):
                 problems.append(f"{n}: 0 to 8 DCA orders, size multiplier 1x to 3x, max holding time 1 to 720 hours, cooldown at least 1 minute")
             if s["risk_pct"] * s["exchange_leverage"] > g["max_position_leverage"] + 1e-9:
                 problems.append(f"{n}: the whole trade would be {s['risk_pct'] * s['exchange_leverage']:.2f}x equity, above the max position size per pair")
+        if s["kind"] in SLAD and not (0 <= s["range_filter"] <= 0.45 and 0 <= s["max_loss_pct"] <= 1):
+            problems.append(f"{n}: the range filter is 0% to 45%, the max loss per trade 0% to 100%")
+        if s["kind"] == "range_reversal" and not (0.02 <= s["rr_zone"] <= 0.45 and 5 <= s["rr_rsi"] <= 45):
+            problems.append(f"{n}: the buy and sell zone is 2% to 45%, the RSI level 5 to 45")
+        if s["kind"] == "grid":
+            if s["grid_mode"] not in GRID_MODES or s["grid_spacing"] not in ("geometric", "arithmetic") or s["grid_exit"] not in GRID_EXITS:
+                problems.append(f"{n}: direction, spacing or what to do outside the range is not one of the choices")
+            if not 2 <= int(s["grid_count"]) <= 100:
+                problems.append(f"{n}: 2 to 100 grids")
+            if s["grid_auto"] and not 6 <= s["grid_hours"] <= 168:
+                problems.append(f"{n}: the auto range is taken from the last 6 to 168 hours")
+            if not s["grid_auto"] and not 0 < s["grid_low"] < s["grid_high"]:
+                problems.append(f"{n}: set a lowest price above 0 and a highest price above it (or turn on Auto range)")
+            if s["cooldown_minutes"] < 0:
+                problems.append(f"{n}: the wait before a new range cannot be negative")
+            if s["risk_pct"] * s["exchange_leverage"] > g["max_position_leverage"] + 1e-9:
+                problems.append(f"{n}: the whole grid would be {s['risk_pct'] * s['exchange_leverage']:.2f}x equity, above the max position size per pair")
         if s["kind"] in ("drop_reversal", "ladder"):
             if not 0.002 <= s["drop_pct"] < 0.9:
                 problems.append(f"{n}: drop size must be between 0.2% and 90%")
@@ -543,14 +650,70 @@ class Bot:
             json.dump(self.st, f, indent=1)
         os.replace(tmp, self.path)
 
-    def log(self, kind, msg, alert=False):
+    def log(self, kind, msg, alert=False, actions=None):
+        """Files a line in the log; with alert, also sends it to the phone. `actions`: buttons on the phone alert, as
+        (label, what the app opens) pairs, shown when the app's address is set in Settings."""
         self.st["events"].append({"t": self.clock(), "kind": kind, "msg": msg})
         del self.st["events"][:-300]
         if alert and self.notify:
             try:
+                if actions:
+                    try:
+                        self.notify(kind, msg, actions)
+                        return
+                    except TypeError:                         # a sender that takes no buttons
+                        pass
                 self.notify(kind, msg)
             except Exception:
                 pass
+
+    def _daily(self, snap, now):
+        """The daily P&L report, sent to the phone once a day at the time set in Settings (alerts.daily_report, "HH:MM" on
+        this computer's clock; empty = off)."""
+        at = str((self.cfg.get("alerts") or {}).get("daily_report") or "")
+        if not re.fullmatch(r"\d{1,2}:\d{2}", at):
+            return
+        lt = time.localtime(now)
+        h, m = (int(x) for x in at.split(":"))
+        day = time.strftime("%Y-%m-%d", lt)
+        if (lt.tm_hour, lt.tm_min) < (h, m) or self.st.get("report_day") == day:
+            return
+        first = self.st.get("report_day") is None
+        self.st["report_day"] = day
+        if first and lt.tm_hour * 60 + lt.tm_min - (h * 60 + m) > 30:          # first start well after the time: count from now
+            self.st["report_eq"], self.st["report_t"] = snap.equity, now
+            return
+        self.log("report", self.daily_report(snap, now), alert=True)
+        self.st["report_eq"], self.st["report_t"] = snap.equity, now
+
+    def daily_report(self, snap, now):
+        """The day in a few lines: balance and its change since the last report, closed trades and their result after fees
+        per strategy, open positions, running grids, Advisor signals."""
+        since = self.st.get("report_t") or now - 86400
+        prev = self.st.get("report_eq")
+        done = [t for t in self.st.get("trades", []) if t.get("live") and t.get("t1", 0) > since]
+        won = sum(1 for t in done if t["usdt"] > 0)
+        total = sum(t["usdt"] for t in done)
+        lines = [f"Daily report, {time.strftime('%a %b %d', time.localtime(now))}",
+                 f"Balance {snap.equity:,.2f} USDT" + (f" ({snap.equity - prev:+,.2f} since the last report)" if prev else ""),
+                 f"Closed: {len(done)} trade(s), {won} won, {total:+,.2f} USDT after fees" if done else "Closed: no trades"]
+        by = {}
+        for t in done:
+            k = t.get("rule") or "Manual"
+            n, u = by.get(k, (0, 0.0))
+            by[k] = (n + 1, u + t["usdt"])
+        lines += [f"- {k}: {n}, {u:+,.2f}" for k, (n, u) in sorted(by.items(), key=lambda kv: kv[1][1], reverse=True)]
+        if snap.positions:
+            lines.append(f"Open: {len(snap.positions)} position(s), unrealized {sum(p.upnl for p in snap.positions):+,.2f} USDT")
+        for s in self.S["strategies"]:
+            gr = (self.st["strat"].get(s["id"]) or {}).get("grid")
+            if s["kind"] == "grid" and gr and gr.get("live") and gr.get("status") != "stopped":
+                lines.append(f"Grid {_pair(s['symbol'])}: {gr['rounds']} round trips, {gr['profit'] - gr['fees']:+,.2f} USDT since it started"
+                             + ("" if gr["status"] == "running" else " (paused)"))
+        n = sum(1 for t in self.st.get("sig_times", []) if t > since)
+        if n or self.S.get("advisor"):
+            lines.append(f"Advisor signals: {n}")
+        return "\n".join(lines)
 
     def _once(self, key, seconds):
         """True at most once per `seconds` for a given key (stops dry-run and alert messages repeating)."""
@@ -572,13 +735,14 @@ class Bot:
                 pass
             if self.S.get("advisor") and not self.S.get("off"):
                 for s in self.S["strategies"]:
-                    if s["enabled"] and s["kind"] == "signal_ladder":
+                    if s["enabled"] and s["kind"] in SLAD:
                         try:
                             self._advise(s, now)
                         except Exception as e:
                             if self._once(f"advise:{s['id']}", 3600):
                                 self.log("error", f"{s['name']}: could not read the signals for {_pair(s['symbol'])}: {type(e).__name__}: {str(e)[:160]}")
             self._orders_refresh(snap, now)
+            self._daily(snap, now)
             self._publish(snap, now)
             self.save()
             return self.status
@@ -592,6 +756,7 @@ class Bot:
                 self.log("error", f"{self.exn} holds {_pair(sym)} as separated positions (isolated margin, separated mode): every fill is its own "
                                   f"position there, so the TP order and other close orders for the whole size are refused. In the {self.exn} app set "
                                   f"{_pair(sym)} to isolated margin, combined mode. The bot already asks for combined when it sets up a pair.", alert=True)
+        self._daily(snap, now)
         try:
             self._hand_gone(snap, now)                          # before any strategy looks at the pair
         except ReadOnly:
@@ -763,6 +928,10 @@ class Bot:
                 lad = ss.get("lad")
                 if lad and lad.get("live") and "tpf" in lad:  # a signal ladder closed this way is filed now, at the price it was closed at
                     self._ladder_end(s, ss, lad, self.clock(), why, gone[s["symbol"]].mark, self.cost_side)
+                gr = ss.get("grid")
+                if gr and gr.get("live") and gr.get("status") != "stopped":     # a grid whose position was closed this way stops, filed now
+                    held = [p for p in positions if p.symbol == s["symbol"] and p.side in gr.get("sides", ())]
+                    self._grid_stop(s, ss, gr, self.clock(), why, closed=held, restart=False)
 
     # ------------------------------------------------------------ size caps
     def _caps(self, snap, now):
@@ -1154,7 +1323,50 @@ class Bot:
         w = cq[-97:]
         unit = sum(abs(b / a - 1) for a, b in zip(w, w[1:])) / max(1, len(w) - 1)
         fresh = now * 1000 - (q[-1][0] + 900_000) < 20 * 60_000 and now * 1000 - (m5[-1][0] + 300_000) < 10 * 60_000
-        return {"rows": rows, "up": sum(v > 0 for _, v in rows), "down": sum(v < 0 for _, v in rows), "unit": unit, "fresh": fresh}
+        return {"rows": rows, "up": sum(v > 0 for _, v in rows), "down": sum(v < 0 for _, v in rows), "unit": unit, "fresh": fresh,
+                "lo": min(w), "hi": max(w)}
+
+    def _entry(self, s, sym, fs, px):
+        """Which way a signal-ladder-type strategy would open now. Signal ladder: the seven fast signals. Range reversal: the
+        price near the bottom (top) of its 24 h range with RSI oversold (overbought) and the last 15-minute close at or beyond
+        the lower (upper) Bollinger Band. Returns {d, rows, up, down, votes, what}; d is 0 when it would not open."""
+        if s["kind"] != "range_reversal":
+            need = int(s["fast_agree"])
+            d = 1 if fs["up"] >= need else (-1 if fs["down"] >= need and not s["long_only"] else 0)
+            return {"d": d, "rows": fs["rows"], "up": fs["up"], "down": fs["down"], "votes": fs["up"] if d > 0 else fs["down"],
+                    "what": f"{fs['up'] if d > 0 else fs['down']}/7 signals {'up' if d > 0 else 'down'}"}
+        q = [x[1] for x in self.ex.closed_candles(sym, "15m", 300)]
+        if len(q) < 100:
+            return {"d": 0, "rows": [], "up": 0, "down": 0, "votes": 0, "what": "too few candles"}
+        w = q[-96:] + [px]
+        lo, hi = min(w), max(w)
+        at = (px - lo) / (hi - lo) if hi > lo else 0.5
+        r = strat.rsi_series(q, 14)[-1]
+        m = sum(q[-20:]) / 20
+        sd = (sum((x - m) ** 2 for x in q[-20:]) / 20) ** 0.5
+        low_b, up_b = m - 2 * sd, m + 2 * sd
+        zone, lvl = float(s["rr_zone"]), float(s["rr_rsi"])
+        rows = [("Near the bottom / top of 24 h", 1 if at <= zone else (-1 if at >= 1 - zone else 0)),
+                ("RSI, 15 min", 1 if r <= lvl else (-1 if r >= 100 - lvl else 0)),
+                ("Bollinger, 15 min", 1 if q[-1] <= low_b else (-1 if q[-1] >= up_b else 0))]
+        up, dn = sum(v > 0 for _, v in rows), sum(v < 0 for _, v in rows)
+        d = 1 if up == 3 else (-1 if dn == 3 and not s["long_only"] else 0)
+        return {"d": d, "rows": rows, "up": up, "down": dn, "votes": 3 if d else max(up, dn), "at": at, "rsi": r,
+                "what": f"price at {at:.0%} of its 24 h range, RSI {r:.0f}, {'below the lower' if d > 0 else 'above the upper'} Bollinger Band"}
+
+    def _range_ok(self, s, ss, fs, px, d):
+        """The range filter on a signal ladder: no long while the price is in the top `range_filter` share of its 24 h
+        range, no short in the bottom share. Returns d, or 0 when the filter holds the trade back (said on the card)."""
+        rf = float(s.get("range_filter") or 0)
+        ss.pop("rangef", None)
+        if not rf or not d or s["kind"] != "signal_ladder" or fs.get("lo") is None:
+            return d
+        lo, hi = min(fs["lo"], px), max(fs["hi"], px)
+        at = (px - lo) / (hi - lo) if hi > lo else 0.5
+        if (d > 0 and at >= 1 - rf) or (d < 0 and at <= rf):
+            ss["rangef"] = {"dir": d, "at": at, "t": self.clock()}
+            return 0
+        return d
 
     @staticmethod
     def _sl_levels(lad):
@@ -1232,6 +1444,11 @@ class Bot:
             pnl = max(-margin_used, lad["qty"] * (lad["avg"] - price) - (lad["cost"] - lad["spent"]) - lad["qty"] * price * fee_out)
         return pnl + lad.get("banked", 0.0)
 
+    def _sl_maxloss(self, s, lad, px):
+        """True once the trade, closed now at market price, would lose at least `max_loss_pct` of its margin budget after fees."""
+        m = float(s.get("max_loss_pct") or 0)
+        return m > 0 and self._sl_pnl(lad, px, self.cost_side) <= -m * lad["budget"]
+
     def _sl_flip(self, s, ss, lad, snap, now, px, trading):
         """Reverse when the signals turn. True when the open trade is to be closed at market so the other side can open.
         All of these must hold: (1) enough fast signals now agree on the other side; (2) closed now at the market price, the
@@ -1243,13 +1460,13 @@ class Bot:
         fs = self._fast(sym, now)
         if fs is None or fs["unit"] <= 0:
             return False
-        need = int(s["fast_agree"])
-        nd = 1 if fs["up"] >= need else (-1 if fs["down"] >= need and not s["long_only"] else 0)
+        en = self._entry(s, sym, fs, px)
+        nd = en["d"]
         if nd != -d:
             return False                                          # the signals do not agree on the other side (or shorts are off)
         side, new = ("long" if d > 0 else "short"), ("long" if nd > 0 else "short")
         pnl, least = self._sl_pnl(lad, px, self.cost_side), float(s["flip_min_usdt"])
-        info = ss["flip"] = {"dir": nd, "votes": fs["up"] if nd > 0 else fs["down"], "pnl": pnl, "min": least, "why": None}
+        info = ss["flip"] = {"dir": nd, "votes": en["votes"], "what": en["what"], "pnl": pnl, "min": least, "why": None}
         le, ex = ss.get("last_exit"), st.get("exits", {}).get(sym)
         if ex and (not le or ex["t"] > le["t"]):
             le = ex
@@ -1369,11 +1586,12 @@ class Bot:
                 if self._once(f"candles:{s['id']}", 6 * 3600):
                     self.log("strategy", f"{s['name']}: too few candles for {sym} yet. Waiting.")
                 return False
-            need = int(s["fast_agree"])
-            d = 1 if fs["up"] >= need else (-1 if fs["down"] >= need and not s["long_only"] else 0)
-            ss.update(fast={"rows": fs["rows"], "up": fs["up"], "down": fs["down"], "unit": fs["unit"]}, target=0, ready=True)
+            en = self._entry(s, sym, fs, px)
+            d = en["d"]
+            ss.update(fast={"rows": en["rows"], "up": en["up"], "down": en["down"], "unit": fs["unit"]}, target=0, ready=True)
             if fs["unit"] <= 0:
                 return False
+            d = self._range_ok(s, ss, fs, px, d)
             units, vd = self._tp_units(s, sym, now)
             ss["tpu"] = {"units": units, "ratio": vd["ratio"], "days": vd["days"]} if vd else None
             plan = self._sl_plan(s, px, fs["unit"], snap.equity, units)
@@ -1418,11 +1636,11 @@ class Bot:
                 st["pending"][sym], sent, ss["block"] = now + 20, True, None
             lad = {"t0": now, "dir": d, "rungs": 1, "last": px, "qty": sizes[0] / px, "spent": sizes[0], "cost": sizes[0] * (1 + self.cost_side),
                    "budget": budget, "L": L, "sizes": sizes, "levels": levels, "tpf": tpf, "stepf": stepf, "unit": fs["unit"], "tpu": units,
-                   "votes": fs["up"] if d > 0 else fs["down"], "p0": px, "signals": fs["rows"], "live": not watch,
+                   "votes": en["votes"], "p0": px, "signals": en["rows"], "live": not watch,
                    "fills": [{"t": now, "price": px, "usdt": sizes[0]}]}
             self._sl_levels(lad)
             ss.update(lad=lad, target=d)
-            self.log("strategy", f"{s['name']}: {lad['votes']}/7 signals {'up' if d > 0 else 'down'} on {_pair(sym)}. Open {side} "
+            self.log("strategy", f"{s['name']}: {en['what']} on {_pair(sym)}. Open {side} "
                                  f"{sizes[0]:,.0f} USDT @ {px:,.6g} · TP {lad['tp']:,.6g} ({tpf:.2%}) · {adds} DCA order(s), step {stepf:.2%}"
                                  f"{', placed one at a time' if adds > 1 and s.get('dca_one', True) and lad['live'] else ''} · "
                                  f"margin budget {budget:,.0f} USDT · {L}x"
@@ -1559,9 +1777,15 @@ class Bot:
                 st["pending"][sym] = now + 20
                 self._ladder_end(s, ss, lad, now, how, lad["tp"] if how == "target" else px, f["maker"] if how == "target" else self.cost_side)
                 return True
+            if self._sl_maxloss(s, lad, px):                       # the loss after fees reached the strategy's max loss per trade
+                self.ex.cancel_all_orders([sym])
+                self.ex.reduce_position(p, p.contracts)
+                st["pending"][sym] = now + 20
+                self._ladder_end(s, ss, lad, now, "max loss", px, self.cost_side)
+                return True
             if s.get("flip_on") and self._sl_flip(s, ss, lad, snap, now, px, trading):      # the signals turned and the trade is far enough in profit
                 fl = ss.pop("flip")
-                self.log("strategy", f"{s['name']}: {fl['votes']}/7 signals now point {'up' if fl['dir'] > 0 else 'down'} on {_pair(sym)} and the {side} is "
+                self.log("strategy", f"{s['name']}: the signals turned ({fl['what']}) on {_pair(sym)} and the {side} is "
                                      f"{fl['pnl']:+,.2f} USDT in profit after fees (min. {fl['min']:,.2f}). Closing it at market price; "
                                      f"the {'long' if fl['dir'] > 0 else 'short'} opens next if the signals still agree.", alert=True)
                 self.ex.cancel_all_orders([sym])
@@ -1586,10 +1810,404 @@ class Bot:
             self._ladder_end(s, ss, lad, now, "target", lad["tp"], f["maker"])
         elif now - lad["t0"] >= s["ladder_hours"] * 3600:
             self._ladder_end(s, ss, lad, now, "time limit", px, self.cost_side)
+        elif self._sl_maxloss(s, lad, px):
+            self._ladder_end(s, ss, lad, now, "max loss", px, self.cost_side)
         elif s.get("flip_on") and act and self._sl_flip(s, ss, lad, snap, now, px, trading):
             ss.pop("flip", None)
             self._ladder_end(s, ss, lad, now, "reversed", px, self.cost_side)
         return False
+
+
+    # ------------------------------------------------------------ grid: limit orders on every step of a price range
+    def _grid_range(self, s, sym, px):
+        """The grid's lowest and highest price: set by hand, or the lowest to highest close of the last grid_hours (15-minute
+        candles up to 75 hours, hourly ones beyond that), with the price now included."""
+        if not s["grid_auto"]:
+            return float(s["grid_low"]), float(s["grid_high"])
+        h = float(s["grid_hours"])
+        if h * 4 <= 300:
+            q = [x[1] for x in self.ex.closed_candles(sym, "15m", 300)][-int(h * 4):]
+        else:
+            q = [x[1] for x in self.ex.closed_candles(sym, "1h", 300)][-int(h):]
+        if len(q) < min(24, h):
+            return None
+        return min(q + [px]), max(q + [px])
+
+    @staticmethod
+    def _grid_levels(lo, hi, n, spacing):
+        if spacing == "arithmetic":
+            return [lo + (hi - lo) * i / n for i in range(n + 1)]
+        r = (hi / lo) ** (1 / n)
+        return [lo * r ** i for i in range(n + 1)]
+
+    def _grid_cs(self, sym):
+        f = getattr(self.ex, "contract_size", None)
+        return float(f(sym)) if f else 1.0
+
+    def _grid_plan(self, s, sym, px, equity):
+        """What a grid started now would be: its steps, which step holds which order, the leverage it may use, the amount per
+        step, and why it cannot start (None when it can)."""
+        rng = self._grid_range(s, sym, px)
+        if not rng:
+            return {"why": f"too few candles for {_pair(sym)} yet to set the auto range"}
+        lo, hi = rng
+        n = int(s["grid_count"])
+        if not 0 < lo < hi:
+            return {"why": "the range has no width"}
+        lv = self._grid_levels(lo, hi, n, s["grid_spacing"])
+        mode, cells = s["grid_mode"], []
+        for i in range(n):
+            b, a = lv[i], lv[i + 1]
+            if mode == "long":
+                side, full = "long", b >= px                      # wholly above the price: bought at the start, sold one step up
+            elif mode == "short":
+                side, full = "short", a <= px                     # wholly below: sold short at the start, bought back one step down
+            elif a <= px:
+                side, full = "long", False
+            elif b >= px:
+                side, full = "short", False
+            else:
+                continue                                          # neutral: the step the price is in has no order
+            cells.append({"i": i, "side": side, "full": full, "c": 0, "oid": None, "op": px if full else None})
+        if not cells:
+            return {"why": "the price is outside the range"}
+        gap_b, gap_t = lv[1] / lv[0] - 1, lv[-1] / lv[-2] - 1
+        L_set = int(s["exchange_leverage"])
+        L = L_set
+        for side in ("long", "short"):                            # the leverage at which a grid filled all the way down (up) is still not liquidated
+            mine = [c for c in cells if c["side"] == side]
+            if not mine:
+                continue
+            prices = [px if c["full"] else (lv[c["i"]] if side == "long" else lv[c["i"] + 1]) for c in mine]
+            avg = len(prices) / sum(1 / x for x in prices)
+            need = (1 - lv[0] * (1 - gap_b) / avg) if side == "long" else (lv[-1] * (1 + gap_t) / avg - 1)
+            L = min(L, int(1 / (max(need, 0.0) + MMR)))
+        L = max(1, L)
+        budget = s["risk_pct"] * equity
+        per = budget * L / len(cells)
+        cs = self._grid_cs(sym)
+        for c in cells:
+            op = px if c["full"] else (lv[c["i"]] if c["side"] == "long" else lv[c["i"] + 1])
+            c["c"] = math.floor(per / (op * cs) + 1e-9)
+        f = getattr(self.ex, "min_usdt", None)
+        low = max(MIN_ORDER_USDT, f(sym, hi) if f else 0.0)
+        step = (hi / lo) ** (1 / n) - 1 if s["grid_spacing"] == "geometric" else (hi - lo) / n / hi
+        fee = 2 * self.cfg["fees"]["maker"]
+        why = None
+        if per < low or min(c["c"] for c in cells) <= 0:
+            pct = math.ceil(1000 * low * len(cells) / L / equity) / 10 if equity > 0 else 0
+            why = (f"Each grid order would be {per:,.0f} USDT; the min. order size for {_pair(sym)} on {self.exn} is {low:,.0f} USDT. "
+                   f"Use fewer grids, or a margin budget of at least {pct:g}% at {L}x.")
+        elif step <= fee:
+            why = f"Each step ({step:.3%}) is not wider than the two maker fees ({fee:.3%}): use fewer grids or a wider range."
+        return {"lo": lo, "hi": hi, "levels": lv, "cells": cells, "L": L, "L_set": L_set, "budget": budget, "per": per, "step": step,
+                "net": step - fee, "why": why}
+
+    def _grid_order(self, sym, c, lv, cs):
+        """Places the order a step needs now: an empty step waits to open (long: buy at its lower price; short: sell at its upper
+        price), a full one waits to close one step further (long: sell at the upper price; short: buy back at the lower)."""
+        long = c["side"] == "long"
+        price = (lv[c["i"] + 1] if long else lv[c["i"]]) if c["full"] else (lv[c["i"]] if long else lv[c["i"] + 1])
+        usdt = c["c"] * cs * price * (1 + 1e-6)
+        if c["full"]:
+            r = self.ex.place_order(sym, c["side"], usdt, "limit", price, reduce=True, max_contracts=c["c"])
+        else:
+            r = self.ex.place_limit(sym, c["side"], usdt, price)
+        c["oid"], c["at"] = str((r or {}).get("id") or ""), price
+        return price
+
+    def _grid_filled(self, sym, oid):
+        f = getattr(self.ex, "order_filled", None)
+        if not f:
+            return None
+        try:
+            return f(sym, oid)
+        except Exception:
+            return None
+
+    def _grid_trend(self, sym):
+        """True while the last two 15-minute closes are both outside their Bollinger Bands (20, 2) on the same side."""
+        q = [x[1] for x in self.ex.closed_candles(sym, "15m", 60)]
+        if len(q) < 22:
+            return False
+        out = []
+        for k in (len(q) - 1, len(q) - 2):
+            w = q[k - 19:k + 1]
+            m = sum(w) / 20
+            sd = (sum((x - m) ** 2 for x in w) / 20) ** 0.5
+            out.append(1 if q[k] > m + 2 * sd else (-1 if q[k] < m - 2 * sd else 0))
+        return out[0] != 0 and out[0] == out[1]
+
+    def _grid_book(self, gr, px, maker):
+        """The grid on the bot's books (signals only, or read-only): a step fills when the price crosses its order."""
+        lv, moved = gr["levels"], True
+        while moved:
+            moved = False
+            for c in gr["cells"]:
+                long, b, a = c["side"] == "long", lv[c["i"]], lv[c["i"] + 1]
+                if not c["full"] and ((long and px <= b) or (not long and px >= a)):
+                    c["full"], c["op"], moved = True, (b if long else a), True
+                elif c["full"] and ((long and px >= a) or (not long and px <= b)):
+                    c["full"], moved = False, True
+                    q, op = c["c"] * gr["cs"], c.get("op") or (b if long else a)
+                    gr["rounds"] += 1
+                    gr["profit"] += q * ((a - op) if long else (op - b))
+                    gr["fees"] += q * ((a if long else b) + op) * maker
+
+    def _grid(self, s, snap, now, act):
+        """One grid per strategy. Started when the strategy trades and its pair is free; then each check: steps whose order
+        filled get the next order, the grid pauses or closes outside its range (per grid_exit) and in a trend (grid_trend_pause),
+        and it stops if the position no longer matches the steps it holds. True = an order went out."""
+        st, sym, ss = self.st, s["symbol"], self._ss(s)
+        if ss["ready"] and now - ss["checked"] < min(max(s["refresh_seconds"], 0), 30):
+            return False
+        ss["checked"], ss["ready"] = now, True
+        px = self.ex.last_price(sym)
+        ss["last_close"] = px
+        maker = self.cfg["fees"]["maker"]
+        gr = ss.get("grid")
+        if gr and gr.get("status") == "stopped":
+            if gr.get("restart_at") and now >= gr["restart_at"]:
+                ss.pop("grid", None)                          # an auto-range grid starts again on a new range
+                gr = None
+            else:
+                return False
+        trading = act and s["trade"] and not self.dry and now >= st["cooldown_until"]
+        watch = not s["trade"] or self.dry
+        if gr is None:                                        # ---- start a grid
+            if not watch and not trading:
+                return False
+            plan = self._grid_plan(s, sym, px, snap.equity)
+            ss["plan"] = {k: plan.get(k) for k in ("lo", "hi", "L", "L_set", "per", "step", "net", "why")}
+            if plan["why"]:
+                return self._sl_block(s, ss, plan["why"]) if not watch else False
+            cs = self._grid_cs(sym)
+            sides = sorted({c["side"] for c in plan["cells"]})
+            first = {side: sum(c["c"] for c in plan["cells"] if c["side"] == side and c["full"]) for side in sides}
+            if not watch:
+                g = self.S["guard"]
+                room = g["max_account_leverage"] * snap.equity - sum(p.notional for p in snap.positions)
+                if st["pending"].get(sym, 0) > now:
+                    return False
+                if plan["budget"] * plan["L"] > room + 1e-6:
+                    return self._sl_block(s, ss, f"The whole grid ({plan['budget'] * plan['L']:,.0f} USDT) does not fit under the max total position size right now ({max(room, 0):,.0f} USDT left).")
+                if [p for p in snap.positions if p.symbol == sym]:
+                    return self._sl_block(s, ss, f"A position is already open on {_pair(sym)}. The grid starts after it is closed.")
+                if sym in st.get("watch", {}) and any(o["symbol"] == sym for o in self.orders):
+                    return self._sl_block(s, ss, f"A manual order is open on {_pair(sym)}. The grid starts after it fills or is cancelled.")
+                try:
+                    self.ex.prepare_symbol(sym, plan["L"])
+                    for side, k in first.items():
+                        if k > 0:                                 # long (short) grid: the steps above (below) the price are bought (sold) now
+                            self.ex.open_position(sym, side, k * cs * px * (1 + 2e-6), 0.0)
+                except ValueError as e:
+                    return self._sl_block(s, ss, f"The grid's first order was rejected: {e}.")
+                st["pending"][sym] = now + 5
+                ss["block"] = None
+            gr = ss["grid"] = {"live": not watch, "t0": now, "levels": plan["levels"], "cells": plan["cells"], "L": plan["L"], "budget": plan["budget"],
+                               "per": plan["per"], "cs": cs, "sides": sides, "step": plan["step"], "net": plan["net"], "p0": px, "status": "running",
+                               "rounds": 0, "profit": 0.0, "fees": sum(first.values()) * cs * px * self.cost_side, "mism": 0, "mode": s["grid_mode"]}
+            self.log("strategy", f"{s['name']}: grid started on {_pair(sym)}: {plan['lo']:,.6g} to {plan['hi']:,.6g}, {int(s['grid_count'])} grids "
+                                 f"({s['grid_spacing']}, {plan['step']:.2%} a step, {plan['net']:.2%} after fees), {plan['per']:,.0f} USDT an order at {plan['L']}x, "
+                                 f"{s['grid_mode']}" + (f" (lowered from {plan['L_set']}x so a grid filled to its end is not liquidated)" if plan["L"] < plan["L_set"] else "")
+                                 + ("." if gr["live"] else ". Signals only, no orders."), alert=gr["live"])
+            if not gr["live"]:
+                return False
+            return True
+        lv, cs = gr["levels"], gr["cs"]
+        gap_b, gap_t = lv[1] / lv[0] - 1, lv[-1] / lv[-2] - 1
+        out = px < lv[0] * (1 - 0.5 * gap_b) or px > lv[-1] * (1 + 0.5 * gap_t)
+        inside = lv[0] <= px <= lv[-1]
+        if not gr["live"]:                                    # ---- on the books
+            if gr["status"] == "running":
+                self._grid_book(gr, px, maker)
+            if out and s["grid_exit"] != "keep" and gr["status"] == "running":
+                if s["grid_exit"] == "close":
+                    self._grid_stop(s, ss, gr, now, "left its range", closed=[], restart=bool(s["grid_auto"]))
+                else:
+                    gr["status"] = "paused-range"
+            elif inside and gr["status"] == "paused-range":
+                gr["status"] = "running"
+            return False
+        if st["pending"].get(sym, 0) > now:
+            return False
+        sent = False                                          # ---- live: fills first
+        try:
+            open_ids = {str(o.get("id")) for o in self.ex.open_orders([sym])}
+        except Exception:
+            return False
+        def settle(c, done):
+            if done:
+                b, a = lv[c["i"]], lv[c["i"] + 1]
+                long = c["side"] == "long"
+                if c["full"]:                                 # a step closed: one round trip earned
+                    q, op = c["c"] * cs, c.get("op") or (b if long else a)
+                    gr["rounds"] += 1
+                    gr["profit"] += q * ((a - op) if long else (op - b))
+                    gr["fees"] += q * ((a if long else b) + op) * maker
+                else:
+                    c["op"] = b if long else a
+                c["full"] = not c["full"]
+            c["oid"] = None                                   # filled: the next order goes out; cancelled elsewhere: placed again
+            c.pop("gone", None)
+
+        unknown = []
+        for c in gr["cells"]:
+            if not c.get("oid") or c["oid"] in open_ids:
+                c.pop("gone", None)
+                continue
+            done = self._grid_filled(sym, c["oid"])
+            if done is None:                                  # not known yet: after 3 checks the position decides (below)
+                c["gone"] = c.get("gone", 0) + 1
+                if c["gone"] >= 3:
+                    unknown.append(c)
+                continue
+            settle(c, done)
+        mine = {p.side: p for p in snap.positions if p.symbol == sym}
+        for side in gr["sides"]:                              # an order gone with no answer from the exchange: filled if the position moved by it
+            want = sum(c["c"] for c in gr["cells"] if c["side"] == side and c["full"]) * cs
+            have = mine[side].contracts * mine[side].contract_size if side in mine else 0.0
+            for c in [u for u in unknown if u["side"] == side]:
+                q = c["c"] * cs
+                if not c["full"] and have - want >= 0.5 * q:
+                    settle(c, True)
+                    want += q
+                elif c["full"] and want - have >= 0.5 * q:
+                    settle(c, True)
+                    want -= q
+                else:
+                    settle(c, False)
+        off = 0.0                                             # does the position match the steps the grid holds?
+        for side in gr["sides"]:
+            want = sum(c["c"] for c in gr["cells"] if c["side"] == side and c["full"]) * cs
+            have = mine[side].contracts * mine[side].contract_size if side in mine else 0.0
+            off = max(off, abs(have - want) / max(min(c["c"] for c in gr["cells"]) * cs, 1e-12))
+        waiting = any(c.get("gone") for c in gr["cells"])   # an order whose fate is not known yet explains a gap for now
+        gr["mism"] = (gr["mism"] + (not waiting)) if off > 0.5 else 0
+        if gr["mism"] >= 3:
+            self.ex.cancel_all_orders([sym], keep_stops=True)
+            self._grid_stop(s, ss, gr, now, "out of step", closed=[], restart=False)
+            self.log("error", f"{s['name']}: the {_pair(sym)} position no longer matches the steps the grid holds (closed or changed outside the grid). "
+                              f"The grid's orders are cancelled and the grid is stopped; the position stays open. Edit the strategy to start a new grid.", alert=True)
+            return True
+        if out and s["grid_exit"] != "keep":                  # ---- outside the range
+            if s["grid_exit"] == "close":
+                self.ex.cancel_all_orders([sym], keep_stops=True)
+                held = [p for p in mine.values()]
+                for p in held:
+                    self.ex.reduce_position(p, p.contracts)
+                st["pending"][sym] = now + 20
+                self._grid_stop(s, ss, gr, now, "left its range", closed=held, restart=bool(s["grid_auto"]))
+                return True
+            if gr["status"] != "paused-range":
+                self.ex.cancel_all_orders([sym], keep_stops=True)
+                for c in gr["cells"]:
+                    c["oid"] = None
+                gr["status"] = "paused-range"
+                self.log("strategy", f"{s['name']}: {_pair(sym)} left the grid's range ({lv[0]:,.6g} to {lv[-1]:,.6g}) at {px:,.6g}. Orders cancelled, "
+                                     f"the position stays; the grid starts again when the price is back in the range.", alert=True)
+            return True
+        if gr["status"] == "paused-range":
+            if not inside:
+                return False
+            gr["status"] = "running"
+            self.log("strategy", f"{s['name']}: {_pair(sym)} is back in the grid's range at {px:,.6g}. Its orders are placed again.", alert=True)
+        trend = bool(s["grid_trend_pause"]) and self._grid_trend(sym)
+        if trend and gr["status"] == "running":               # ---- a trend: opening orders come off, closing orders stay
+            for c in gr["cells"]:
+                if not c["full"] and c.get("oid"):
+                    try:
+                        self.ex.cancel_order(sym, c["oid"])
+                        c["oid"] = None
+                    except Exception:
+                        pass                                  # filled meanwhile: seen as a fill next check
+            gr["status"] = "paused-trend"
+            self.log("strategy", f"{s['name']}: {_pair(sym)} broke out of its Bollinger Bands: no new grid orders until it settles. Take-profit orders stay.")
+            sent = True
+        elif not trend and gr["status"] == "paused-trend":
+            gr["status"] = "running"
+            self.log("strategy", f"{s['name']}: {_pair(sym)} settled back inside its Bollinger Bands: the grid's orders are placed again.")
+        errs = []
+        for c in gr["cells"]:                                 # ---- every step without an order gets one
+            if c.get("oid"):
+                continue
+            if not c["full"] and gr["status"] != "running":
+                continue                                      # opening orders wait out a trend
+            if c["full"] and c["side"] not in mine:
+                continue                                      # its position is not visible yet
+            try:
+                self._grid_order(sym, c, lv, cs)
+                sent = True
+            except ReadOnly:
+                raise
+            except Exception as e:
+                errs.append(f"{type(e).__name__}: {str(e)[:120]}")
+        if errs and self._once(f"griderr:{s['id']}", 900):
+            self.log("error", f"{s['name']}: {self.exn} did not take {len(errs)} grid order(s) on {_pair(sym)}: {errs[0]}. They are tried again at the next check.", alert=True)
+        return sent
+
+    def _grid_stop(self, s, ss, gr, now, why, closed, restart):
+        """A grid ends: what it earned on finished steps, less fees, plus what closing its position made (closed = the positions
+        closed just now, before closing). Filed in the history as one entry."""
+        maker = self.cfg["fees"]["maker"]
+        pnl = gr["profit"] - gr["fees"]
+        for p in closed:
+            pnl += p.upnl - p.notional * self.cost_side
+        if not gr["live"]:                                    # on the books: what its open steps come to at the price now
+            px = self.ex.last_price(s["symbol"])
+            for c in gr["cells"]:
+                if c["full"] and c.get("op"):
+                    q = c["c"] * gr["cs"]
+                    pnl += q * ((px - c["op"]) if c["side"] == "long" else (c["op"] - px)) - q * px * self.cost_side
+        gr.update(status="stopped", restart_at=(now + max(0.0, float(s["cooldown_minutes"])) * 60) if restart else None, result=pnl, t1=now)
+        for c in gr["cells"]:
+            c["oid"] = None
+        self.st.setdefault("trades", []).append({
+            "id": f"{int(now * 1000)}{s['id']}", "t0": gr["t0"], "t1": now, "symbol": s["symbol"], "rule": s["name"], "dir": 0, "live": gr["live"],
+            "how": "grid", "usdt": pnl, "result": pnl / gr["budget"] if gr["budget"] else 0.0, "budget": gr["budget"], "L": gr["L"],
+            "entries": gr["rounds"], "fills": [], "first": gr.get("p0"), "avg": None, "out": None, "fees": gr["fees"] + sum(p.notional * self.cost_side for p in closed),
+            "grid": {"rounds": gr["rounds"], "lo": gr["levels"][0], "hi": gr["levels"][-1], "why": why}})
+        del self.st["trades"][:-500]
+        ls = ss.setdefault("lstat", {"n": 0, "won": 0, "sum": 0.0, "sale": 0, "time": 0, "liq": 0, "other": 0, "recent": []})
+        self._ls_split(ls)
+        b = ls["real" if gr["live"] else "book"]
+        b["n"], b["won"], b["usdt"] = b["n"] + 1, b["won"] + (pnl > 0), b["usdt"] + pnl
+        ls["n"], ls["won"] = ls["n"] + 1, ls["won"] + (pnl > 0)
+        if gr["live"]:
+            self._exit_mark(s["symbol"], 0, now)
+        then = (f" A new grid starts on a new range in {float(s['cooldown_minutes']):g} min." if restart else
+                " Edit the strategy to start a new grid." if why in ("left its range", "out of step") else "")
+        self.log("strategy", f"{s['name']}: grid on {_pair(s['symbol'])} stopped ({why}) after {gr['rounds']} round trip(s) and {(now - gr['t0']) / 3600:.1f} h. "
+                             f"Result {pnl:+,.2f} USDT after fees{'' if gr['live'] else ' (signals only, no orders)'}.{then}", alert=gr["live"])
+
+    @staticmethod
+    def _grid_card(gr, px):
+        """What the strategy's card shows of its grid."""
+        if not gr:
+            return None
+        lv, cells = gr["levels"], gr["cells"]
+        full = [c for c in cells if c["full"]]
+        buys = [lv[c["i"]] for c in cells if (c["side"] == "long") != c["full"]]
+        sells = [lv[c["i"] + 1] for c in cells if (c["side"] == "long") == c["full"]]
+        nb = max([x for x in buys if px is None or x <= px * 1.000001] or [None], key=lambda x: -1e18 if x is None else x)
+        ns = min([x for x in sells if px is None or x >= px * 0.999999] or [None], key=lambda x: 1e18 if x is None else x)
+        return {"live": gr["live"], "status": gr["status"], "lo": lv[0], "hi": lv[-1], "n": len(lv) - 1, "cells": len(cells), "full": len(full),
+                "per": gr["per"], "L": gr["L"], "budget": gr["budget"], "step": gr["step"], "net": gr["net"], "rounds": gr["rounds"],
+                "profit": gr["profit"], "fees": gr["fees"], "t0": gr["t0"], "mode": gr.get("mode"), "next_buy": nb, "next_sell": ns,
+                "restart_at": gr.get("restart_at"), "result": gr.get("result")}
+
+    def _grid_release(self, s):
+        """A grid whose rule is changed, switched off or deleted: its orders come off; what it holds stays as your position."""
+        ss = self.st["strat"].get(s["id"]) or {}
+        gr = ss.get("grid")
+        if not gr or not gr.get("live") or gr.get("status") == "stopped" or self.dry:
+            ss.pop("grid", None)
+            return ""
+        self.ex.cancel_all_orders([s["symbol"]], keep_stops=True)
+        held = [p for p in self.ex.snapshot().positions if p.symbol == s["symbol"]]
+        self._grid_stop(s, ss, gr, self.clock(), "changed or switched off", closed=[], restart=False)
+        ss.pop("grid", None)
+        return "; its grid orders were cancelled" + ("; the position it holds stays open until you close it" if held else "")
 
     # ------------------------------------------------------------ signals board: which standard signals are on, per market
     def _board(self, now):
@@ -1623,8 +2241,10 @@ class Bot:
         """Updates the signal and its scoreboard. Sends an order when `act` and the strategy trades. True = order sent."""
         if s["kind"] == "ladder":
             return self._ladder(s, snap, now, act)
-        if s["kind"] == "signal_ladder":
+        if s["kind"] in SLAD:
             return self._sladder(s, snap, now, act)
+        if s["kind"] == "grid":
+            return self._grid(s, snap, now, act)
         st, sym = self.st, s["symbol"]
         ss = self._ss(s)
         if not self._signal(s, ss, now):
@@ -1777,24 +2397,36 @@ class Bot:
         if not fs["fresh"]:
             return
         px = self.ex.last_price(sym)
-        need = int(s["fast_agree"])
-        d = 1 if fs["up"] >= need else (-1 if fs["down"] >= need else 0)
+        if s["kind"] == "range_reversal":
+            en = self._entry({**s, "long_only": False}, sym, fs, px)
+            ss["fast"].update(rows=en["rows"], up=en["up"], down=en["down"])
+            d = en["d"]
+        else:
+            need = int(s["fast_agree"])
+            d = 1 if fs["up"] >= need else (-1 if fs["down"] >= need else 0)
         sa = ss.setdefault("salert", {"on": 0, "dir": 0, "t": -1e18})
         was, sa["on"] = sa["on"], d
         if d == 0 or d == was or (d == sa["dir"] and now - sa["t"] < self.SIG_GAP):
             return
         sa.update(dir=d, t=now, px=px)
+        sg = self.st.setdefault("sig_times", [])
+        sg.append(now)
+        del sg[:-500]
         q = [x[1] for x in self.ex.closed_candles(sym, "15m", 300)][-96:] + [px]
         lo, hi = min(q), max(q)
         at = (px - lo) / (hi - lo) if hi > lo else 0.5
         where = "near the top" if at >= 0.8 else "near the bottom" if at <= 0.2 else "mid-range"
-        votes = fs["up"] if d > 0 else fs["down"]
-        against = [n for n, v in fs["rows"] if v and (v > 0) != (d > 0)]
-        flat = [n for n, v in fs["rows"] if not v]
-        self.log("signal", f"{_pair(sym)} {'LONG' if d > 0 else 'SHORT'}: {votes} of 7 signals agree. Price {px:,.6g}. "
+        rows = ss["fast"]["rows"]
+        votes = sum(1 for _, v in rows if v and (v > 0) == (d > 0))
+        against = [n for n, v in rows if v and (v > 0) != (d > 0)]
+        flat = [n for n, v in rows if not v]
+        what = (f"range reversal ({votes} of 3 agree)" if s["kind"] == "range_reversal" else f"{votes} of 7 signals agree")
+        side = "long" if d > 0 else "short"
+        self.log("signal", f"{_pair(sym)} {side.upper()}: {what}. Price {px:,.6g}. "
                            f"24 h range {lo:,.6g} to {hi:,.6g}: price at {at:.0%} of it, {where}."
                            + (f" Against: {', '.join(against)}." if against else "") + (f" Neutral: {', '.join(flat)}." if flat else "")
-                           + f" ({s['name']}. Advisor: no order placed.)", alert=True)
+                           + f" ({s['name']}. Advisor: no order placed.)", alert=True,
+                 actions=[(f"Open {side}", f"order={sym}&side={side}"), ("Open the app", "")])
 
     def _c_advisor_on(self, a):
         """Advisor: the bot reads only. No strategy trades, no order is placed, moved or cancelled, and the account TP, the
@@ -1910,7 +2542,11 @@ class Bot:
                 continue
             ss = self.st["strat"].get(s["id"]) or {}
             lad = ss.get("lad")
-            if s["kind"] in LADDERS:
+            if s["kind"] == "grid":
+                gr = ss.get("grid")
+                if gr and gr.get("live") and gr.get("status") != "stopped" and side in gr.get("sides", ()):
+                    return "grid", s, ss
+            elif s["kind"] in LADDERS:
                 if lad and lad.get("live") and ("long" if lad.get("dir", 1) > 0 else "short") == side:
                     return "ladder", s, ss
             elif s["enabled"] and s["trade"] and ss.get("live") and (ss["live"] > 0) == (side == "long"):
@@ -2615,6 +3251,9 @@ class Bot:
         if s["kind"] in LADDERS and lad and not lad.get("live"):
             ss.update(lad=None, target=0, cool_until=0)
             return "; the signals-only trade it was tracking is dropped, the next signal places orders"
+        if s["kind"] == "grid" and ss.get("grid") and not ss["grid"].get("live"):
+            ss.pop("grid", None)
+            return "; the grid it was tracking on its books is dropped, and a grid with real orders starts at the next check"
         return ""
 
     def _release(self, s):
@@ -2622,7 +3261,9 @@ class Bot:
         off, so nothing adds to a position the bot no longer manages. The position and its target order stay."""
         ss = self.st["strat"].get(s["id"]) or {}
         lad = ss.get("lad")
-        if s["kind"] != "signal_ladder" or not lad or not lad.get("live") or self.dry:
+        if s["kind"] == "grid":
+            return self._grid_release(s)
+        if s["kind"] not in SLAD or not lad or not lad.get("live") or self.dry:
             return ""
         side = "long" if lad["dir"] > 0 else "short"
         self.ex.cancel_all_orders([s["symbol"]], keep_stops=True)
@@ -2867,6 +3508,8 @@ class Bot:
                                "flip": ss.get("flip") if s.get("flip_on") and ss.get("lad") else None,
                                "tpu": ss.get("tpu") if s.get("tp_auto") else None,
                                "salert": ss.get("salert") if self.S.get("advisor") else None,
+                               "rangef": ss.get("rangef") if now - (ss.get("rangef") or {}).get("t", -1e18) < 900 else None,
+                               "grid": self._grid_card(ss.get("grid"), last) if s["kind"] == "grid" else None,
                                "err": ss.get("err") if now - (ss.get("err") or {}).get("t", -1e18) < 900 else None})
         orders_by, orders_other = self._orders_of(snap)
         owners = {(p.symbol, p.side): self._owner(p.symbol, p.side) for p in snap.positions}

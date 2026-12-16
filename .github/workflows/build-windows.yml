@@ -24,7 +24,7 @@ jobs:
       - name: Run the checks on Windows
         shell: pwsh
         run: |
-          foreach ($t in "test_strategy","test_bot","test_control","test_dashboard","test_app","test_market","test_weex_calls","test_weex_bot","test_coins","test_signal_ladder","test_hand_orders","test_manual_plan","test_bot_off","test_reverse","test_tp_auto","test_refused","test_dca_one","test_advisor","test_update") {
+          foreach ($t in "test_strategy","test_bot","test_control","test_dashboard","test_app","test_market","test_weex_calls","test_weex_bot","test_coins","test_signal_ladder","test_hand_orders","test_manual_plan","test_bot_off","test_reverse","test_tp_auto","test_refused","test_dca_one","test_advisor","test_update","test_grid","test_range_tools","test_extras") {
             python "tests/$t.py"
             if ($LASTEXITCODE -ne 0) { throw "$t failed" }
           }

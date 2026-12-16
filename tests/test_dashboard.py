@@ -72,6 +72,20 @@ class FakeApp:
         self.installs += 1
         return "v2.24 downloaded and checked"
 
+    learned, bt = [], []
+
+    def learn_url(self, url):
+        self.learned.append(url)
+
+    def backtest_status(self):
+        return {"running": False, "result": {"days": 7.0} if self.bt else None}
+
+    def backtest_start(self, sid, days):
+        if days not in (7, 14, 30):
+            raise ValueError("pick 7, 14 or 30 days")
+        self.bt.append((sid, days))
+        return "backtest started"
+
     def reset_mode(self):
         self.resets += 1
         return "reset"
@@ -269,6 +283,23 @@ check("with a source it reports the newer version", J(req("/api/update", cookie=
 check("installing needs the password again", req("/api/update", {}, cookie)[0] == 403 and app.installs == 0)
 check("installing is not accepted over plain http", req("/api/update", {"password": PW}, cookie, headers=WIFI)[0] == 403 and app.installs == 0)
 check("installing is not accepted from another website", req("/api/update", {"password": PW}, cookie, headers={"Origin": "https://evil.example"})[0] == 403 and app.installs == 0)
+# ---- backtest and the address the alert buttons open
+check("a backtest needs a session", req("/api/backtest")[0] == 401 and req("/api/backtest", {"id": "a", "days": 7})[0] == 401 and not app.bt)
+c, body, _ = req("/api/backtest", {"id": "s1", "days": 14}, cookie)
+check("with one it starts, no password needed (it places nothing)", c == 200 and app.bt == [("s1", 14)] and J(req("/api/backtest", cookie=cookie)[1])["result"]["days"] == 7.0)
+check("a wrong length is refused with the reason", req("/api/backtest", {"id": "s1", "days": 9}, cookie)[0] == 400)
+req("/api/status", cookie=cookie)
+check("opening the app on this computer does not set the alert address", app.learned == [])
+req("/api/status", cookie=cookie, headers={**TUNNEL, "Host": "bot.example.com"})
+check("opening it through the tunnel teaches the bot its address", app.learned == ["https://bot.example.com"])
+req("/api/status", cookie=cookie, headers={**TUNNEL, "Host": "192.168.1.50:8787"})
+check("an address that is not a web name is ignored", app.learned == ["https://bot.example.com"])
+check("setting the alert address by hand needs the password", req("/api/app", {"app_url": "https://x.example.com"}, cookie, headers=TUNNEL)[0] == 403
+      and not any("app_url" in ch for ch in app.changes))
+c, body, _ = req("/api/app", {"daily_report": "08:00"}, cookie)
+check("the daily report time needs no password", c == 200 and app.changes[-1] == {"daily_report": "08:00"})
+app.changes.clear()
+
 c, body, _ = req("/api/update", {"password": PW}, cookie, headers=TUNNEL)
 check("with the password, through the tunnel: installed", c == 200 and app.installs == 1 and "2.24" in J(body)["msg"])
 check("changing the update source needs the password", req("/api/app", {"update_repo": "evil/bot"}, cookie)[0] == 403 and "update_repo" not in (app.changes[-1] if app.changes else {}))

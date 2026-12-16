@@ -69,6 +69,7 @@ const PROGRAM = {
   session_hours: {label: "Stay signed in for", type: "num", unit: "hours", hint: "After this the app asks for the password again."},
   heartbeat_url: {label: "Outside monitor address (optional)", type: "text", hint: "A ping address from a service such as healthchecks.io. It alerts you if the bot itself stops."},
   ntfy_topic: {label: "Alert name", type: "text", hint: "12 or more letters and digits. It works like a password: anyone who knows it can read your alerts."},
+  daily_report: {label: "Daily report at", type: "text", hint: "A time like 21:00 (24-hour clock, this computer's time). Once a day the bot sends your balance, the day's closed trades and their result after fees, open positions and running grids. Leave empty for off."},
   home_network: {label: "Also allow devices on my home network", type: "bool", hint: "plain http: fine at home. Keys and mode stay locked from there"},
   port: {label: "Port", type: "num", hint: "The number in the app's address. Leave 8787 unless another program uses it."},
 };
@@ -144,7 +145,17 @@ async function tick() {
   }
   if (S.starting) return renderStarting();
   render();
+  fromAlert();
   maybePlan();
+}
+
+function fromAlert() {                            // an alert's Open long / Open short button: #order=BTC%2FUSDT%3AUSDT&side=long
+  const q = new URLSearchParams(location.hash.slice(1)), symbol = q.get("order"), side = q.get("side");
+  if (!symbol) return;
+  history.replaceState(null, "", location.pathname + location.search);
+  if (!/^[A-Z0-9]+\/USDT:USDT$/.test(symbol) || !["long", "short"].includes(side)) return;
+  if (!$("sheet").hidden) closeSheet();
+  orderSheet(symbol, side);
 }
 
 function age(text, bad) { $("age").textContent = text; $("age").className = "tag" + (bad ? " stale" : ""); }
@@ -284,6 +295,8 @@ function syncForm() {
   const m = $("f_size_mode"), show = (k, on) => { const el = $("sheetbox").querySelector(`[data-f="${k}"]`); if (el) el.hidden = !on; };
   const ta = $("f_tp_auto");                         // the slow-day TP shows only while the TP follows volatility
   if (ta) show("vol_target_min", ta.checked);
+  const ga = $("f_grid_auto");                       // auto range: hours back; set by hand: lowest and highest price
+  if (ga) { show("grid_hours", ga.checked); show("grid_low", !ga.checked); show("grid_high", !ga.checked); }
   const rv = $("f_flip_on");                         // the min. profit shows only while reversing is on
   if (rv) show("flip_min_usdt", rv.checked);
   const fl = $("f_floor_on");                        // the trailing stop's own settings show only while it is on
@@ -307,12 +320,12 @@ function descsFor(id, x) {
   const d = Object.assign({}, META.fields), h = META.kinds[id].hints || {};
   for (const [k, v] of Object.entries(h)) d[k] = Object.assign({}, d[k], {label: v[0], hint: v[1]});
   const add = (k, calc) => { if (d[k]) d[k] = Object.assign({}, d[k], {calc}); };
-  if (id === "signal_ladder" || id === "ladder") {                 // what the numbers come to on your account right now
+  if (SLAD.includes(id) || id === "ladder" || id === "grid") {    // what the numbers come to on your account right now
     add("risk_pct", v => S && isFinite(v.risk_pct) ? `Right now: ${usdt0(S.equity * v.risk_pct)} of margin`
       + (isFinite(v.exchange_leverage) && v.exchange_leverage >= 1 ? `, a position of up to ${usdt0(S.equity * v.risk_pct * v.exchange_leverage)} at ${v.exchange_leverage}x.` : ".") : "");
   }
   const u = x && ((x.fastsig && x.fastsig.unit) || (x.lad && x.lad.unit));     // the pair's usual 15-minute move, as the bot last measured it
-  if (id === "signal_ladder" && u > 0) {
+  if (SLAD.includes(id) && u > 0) {
     const now = k => v => isFinite(v[k]) ? `On ${sym(x.symbol)} right now: about ${(100 * Math.max(0.002, v[k] * u)).toFixed(2)}%.` : "";
     add("vol_target", now("vol_target")); add("vol_step", now("vol_step")); add("vol_target_min", now("vol_target_min"));
   }
@@ -481,8 +494,10 @@ function score(b) {
   return t;
 }
 
-const isLad = x => x.kind === "ladder" || x.kind === "signal_ladder";
-const sizeText = x => isLad(x) ? `${(100 * x.risk_pct).toFixed(0)}% of equity as margin, ${x.exchange_leverage}x`
+const SLAD = ["signal_ladder", "range_reversal"];
+const isLad = x => x.kind === "ladder" || SLAD.includes(x.kind);
+const CAN_BT = ["signal_ladder", "range_reversal", "grid", "ladder", "ema_trend", "breakout", "macd", "rsi", "bollinger", "confluence"];
+const sizeText = x => isLad(x) || x.kind === "grid" ? `${(100 * x.risk_pct).toFixed(0)}% of equity as margin, ${x.exchange_leverage}x`
   : x.size_mode === "auto" ? `${(100 * x.risk_pct).toFixed(1)}% of equity as margin, auto leverage up to ${x.exchange_leverage}x` : `${x.leverage}x equity`;
 const ruleLabel = x => { const k = META ? META.kinds[x.kind] : null; return (k ? k.label.split(" (")[0] : x.kind) + (k && k.fields.includes("timeframe") ? ", " + x.timeframe : ""); };
 
@@ -532,7 +547,18 @@ function strategyCards(s) {
                  + (l.rungs <= x.ladder_adds ? ` · next DCA order ${px(l.last * (1 - x.ladder_step))}` : " · no DCA orders left") + ` · max holding time ends ${tm(l.t0 + x.ladder_hours * 3600)}`
                : `Waiting for a ${(100 * x.drop_pct).toFixed(1)}% drop within ${x.drop_minutes} min. Now: <b>${pct(x.move, 2)}</b>.`
                  + (x.cool_until && x.cool_until > now ? ` Next trade allowed after ${tm(x.cool_until)}.` : "");
-    } else if (x.kind === "signal_ladder") {
+    } else if (x.kind === "grid") {
+      const g = x.grid, word = {running: "running", "paused-range": "paused: price outside the range", "paused-trend": "paused: trending (TP orders stay)", stopped: "stopped"};
+      if (g && g.status !== "stopped") {
+        info = `<b>Grid ${esc(word[g.status] || g.status)}${g.live ? "" : " (signals only, no orders)"}</b> · ${px(g.lo)} to ${px(g.hi)} · ${g.n} grids (${(100 * g.step).toFixed(2)}% a step, ${(100 * g.net).toFixed(2)}% after fees) · ${n(g.per, 0)} USDT an order · ${g.L}x`
+             + `<br>${g.full} of ${g.cells} steps hold a position` + (g.next_buy ? ` · next buy ${px(g.next_buy)}` : "") + (g.next_sell ? ` · next sell ${px(g.next_sell)}` : "")
+             + `<br>Grid profit: <b class="${pnlc(g.profit - g.fees)}">${signed(g.profit - g.fees)} USDT</b> after fees from ${g.rounds} round trip${g.rounds === 1 ? "" : "s"} since ${tm(g.t0)} (not counting the open steps)`;
+      } else if (g && g.restart_at) info = `Last grid stopped (${signed(g.result || 0)} USDT). A new one starts on a new range after ${tm(g.restart_at)}.`;
+      else if (g) info = `Grid stopped (${signed(g.result || 0)} USDT). Edit the strategy, or turn it off and on, to start a new grid.`;
+      else info = x.trade ? "Starting a grid at the next check." : "The grid runs on the bot's books (signals only) from the next check.";
+      if (x.plan && !g) info += `<br>Next grid: ${px(x.plan.lo)} to ${px(x.plan.hi)} · ${x.plan.L}x · ${n(x.plan.per, 0)} USDT an order`;
+      if (x.block) info += `<br><span class="bad"><b>Not trading.</b> ${esc(x.block)}</span>`;
+    } else if (SLAD.includes(x.kind)) {
       const l = x.lad, fs = x.fastsig, lo = v => (100 * Math.max(0.002, v)).toFixed(2) + "%", word = d => d > 0 ? "long" : "short";
       const tu = x.tpu, day = tu ? (tu.ratio <= 0.5 ? "a slow day" : tu.ratio >= 1.5 ? "a volatile day" : "between slow and volatile") : "";
       const tpNote = x.tp_auto ? (tu ? ` (${tu.units} of ${x.vol_target} units: ${esc(sym(x.symbol))} is moving ${tu.ratio.toFixed(2)}x its usual, ${day})`
@@ -545,10 +571,13 @@ function strategyCards(s) {
         if (l.tp_missing) info += `<br><span class="bad"><b>The TP order is not on ${esc(EXN())}.</b> It was refused: ${esc(l.tp_missing.why || "")}. The bot closes this trade at market price when the price reaches ${px(l.tp)}, while it is running, and tries the order again every 2 minutes.</span>`;
         if ((l.dca_missing || []).length) info += `<br><span class="bad"><b>DCA order ${l.dca_missing.join(", ")} is not on ${esc(EXN())}.</b> The bot tries again every 2 minutes.</span>`;
       } else if (fs) {
-        info = `Signals: <b>${fs.up} up · ${fs.down} down</b> of 7 · opens at ${x.fast_agree}${x.long_only ? " up" : ""}`
+        info = (x.kind === "range_reversal" ? `Range reversal: <b>${fs.up} up · ${fs.down} down</b> of 3 · opens when all 3 agree`
+                                             : `Signals: <b>${fs.up} up · ${fs.down} down</b> of 7 · opens at ${x.fast_agree}${x.long_only ? " up" : ""}`)
              + (x.plan ? `<br>Next trade: TP ${lo(x.plan.tpf)}${tpNote} · DCA step ${lo(x.vol_step * fs.unit)} · ${x.plan.L}x${x.plan.L < x.plan.L_set ? " (lowered from " + x.plan.L_set + "x for this pair)" : ""} · ${n(x.plan.entry, 0)} USDT per order` : "");
         if (x.wait) info += `<br>No new ${word(x.wait.dir)} until ${tm(x.wait.until)}. A ${word(-x.wait.dir)} can open right away.`;
+        if (x.rangef) info += `<br>Range filter: <b>no ${word(x.rangef.dir)}</b> while the price is at ${(100 * x.rangef.at).toFixed(0)}% of its 24 h range (${x.rangef.dir > 0 ? "top" : "bottom"} ${(100 * x.range_filter).toFixed(0)}% is off limits).`;
       } else info = "Loading market data.";
+      if (l && x.max_loss_pct > 0) info += `<br>Max loss per trade: closes at market if the loss after fees reaches ${(100 * x.max_loss_pct).toFixed(0)}% of its margin budget.`;
       if (x.flip_on && (l || fs)) info += `<br>Reverses when the signals turn and the trade is more than ${n(x.flip_min_usdt)} USDT in profit after fees.`
         + (x.flip ? ` Signals now point ${word(x.flip.dir)} (${x.flip.votes}/7). No reversal yet: ${esc(x.flip.why || "")}.` : "");
       if (S.advisor) info += `<br>Advisor · last message: ` + (x.salert && x.salert.dir ? `<b>${x.salert.dir > 0 ? "LONG" : "SHORT"}</b> at ${px(x.salert.px)}, ${tm(x.salert.t)}` : "none yet");
@@ -562,10 +591,10 @@ function strategyCards(s) {
     if (x.enabled && x.lev_why) info += `<br>Leverage for this signal: ${esc(x.lev_why)}`;
     if (x.enabled && x.blocked) info += `<br><span class="warn">Its position was closed by SL, liquidation or on the exchange. Waiting for the next signal.</span>`;
     if (x.enabled && x.err) info += `<br><span class="bad"><b>Error ${tm(x.err.t)}.</b> ${esc(x.err.msg)}</span>`;
-    const sizing = x.kind === "signal_ladder" ? `${(100 * x.risk_pct).toFixed(0)}% of equity · up to ${x.exchange_leverage}x`
+    const sizing = SLAD.includes(x.kind) || x.kind === "grid" ? `${(100 * x.risk_pct).toFixed(0)}% of equity · up to ${x.exchange_leverage}x`
                  : isLad(x) ? `${(100 * x.risk_pct).toFixed(0)}% of equity · ${x.exchange_leverage}x`
                  : x.size_mode === "auto" ? `auto leverage, up to ${x.exchange_leverage}x` : `${x.leverage}x equity · ${x.exchange_leverage}x leverage`;
-    const ls = x.lstat, board = isLad(x)
+    const ls = x.lstat, board = isLad(x) || x.kind === "grid"
       ? `<div class="k">Closed trades</div>` + (ls && ls.n ? splitBoard(ls) : "None yet.")
       : `<div class="k">Signal stats · every signal counted as a demo trade, after fees</div>${score(x.book)}`;
     h += `<div class="card"><div class="shead"><div><div class="t">${esc(x.name)}</div>
@@ -578,6 +607,7 @@ function strategyCards(s) {
         <button class="small" data-act="s-toggle" data-id="${esc(x.id)}">${x.enabled ? "Turn off" : "Turn on"}</button>
         <button class="small" data-act="s-trade" data-id="${esc(x.id)}">${x.trade ? "Stop auto-trade" : "Start auto-trade"}</button>
         <button class="small" data-act="s-copy" data-id="${esc(x.id)}">Copy to other pairs</button>
+        ${CAN_BT.includes(x.kind) ? `<button class="small" data-act="bt" data-id="${esc(x.id)}">Backtest</button>` : ""}
         <button class="small" data-act="s-reset" data-id="${esc(x.id)}">Reset stats</button>
         <button class="small danger" data-act="s-del" data-id="${esc(x.id)}">Delete</button></div></div>`;
   }
@@ -665,7 +695,10 @@ function programCards() {
   const t = a.alerts.ntfy_topic;
   return `<div class="card"><h2>Phone alerts</h2>
     <div class="sub">${t ? `<span class="good">On.</span> Alert name ends in ${esc(t.slice(-4))}. The bot pushes opened and closed positions, account TP and trailing-stop events and errors to the ntfy app.` : "Off. The bot can push opened and closed positions, account events and errors to your phone through the free ntfy app."}</div>
-    <div class="row"><button data-act="a-setup">${t ? "Change" : "Set up"}</button>${t ? `<button data-act="a-test">Send a test alert</button><button class="danger" data-act="a-off">Turn off</button>` : ""}</div></div>
+    ${t ? kv("Daily report", a.alerts.daily_report ? "at " + esc(a.alerts.daily_report) : "off") + kv("Alert buttons open", a.alerts.app_url ? esc(a.alerts.app_url) : "not set yet") : ""}
+    ${t && !a.alerts.app_url ? `<div class="sub">Open the app once through your tunnel address (https://...) and the bot fills this in by itself. Then a tap on an alert opens the app, and Advisor alerts get Open long / Open short buttons.</div>` : ""}
+    <div class="row"><button data-act="a-setup">${t ? "Change" : "Set up"}</button>${t ? `<button data-act="a-test">Send a test alert</button><button data-act="a-report">Daily report</button>
+      <button data-act="a-url"${a.can_edit_access ? "" : " disabled"}>Button address</button><button class="danger" data-act="a-off">Turn off</button>` : ""}</div></div>
   <div class="card"><h2>Fees and timing</h2>
     ${kv("Taker / maker fee", p2(f.taker) + " / " + p2(f.maker))}${kv("Slippage", p2(f.slippage))}${kv("Funding rate per day (signal stats)", p2(f.funding_per_day))}
     ${kv("Checks the market every", a.poll_seconds + " s")}${kv("Stays signed in for", a.session_hours + " h")}${kv("Outside monitor", a.alerts.heartbeat_url ? "on" : "off")}
@@ -694,7 +727,7 @@ function renderStarting() {
 let logView = "trades";
 const money = v => `<b class="${pnlc(v)}">${signed(v)} USDT</b>`;
 const coinOf = s => s.split("/")[0];
-const HOW = {reversed: "Reversed (signals turned)", target: "TP", sale: "TP", stop: "SL", liquidated: "Liquidation", "time limit": "Max holding time", "closed by hand": "Manual close",
+const HOW = {"max loss": "Max loss per trade", grid: "Grid stopped", reversed: "Reversed (signals turned)", target: "TP", sale: "TP", stop: "SL", liquidated: "Liquidation", "time limit": "Max holding time", "closed by hand": "Manual close",
              "closed outside the bot": "Closed on the exchange", "closed outside the ladder": "Closed on the exchange", "closed at the goal": "Account TP",
              "closed at the floor": "Trailing stop", "closed at the cash-out": "Take profit now"};
 const KIND = {floor: "trailing stop", goal: "account TP", bank: "transfer", cap: "limit"};
@@ -714,7 +747,7 @@ function log(s) {
   if (!tr.length) return h + `<div class="empty">No closed positions yet.</div></div>`;
   h += `<div class="sub" style="margin:8px 0 2px">${tr.length} closed · Realized PNL ${money(tr.reduce((a, t) => a + t.usdt, 0))}</div>`;
   for (const t of tr) {
-    h += `<button class="trade" data-act="trade" data-id="${esc(t.id)}"><span class="l"><span><b>${esc(sym(t.symbol))}</b> <span class="${t.dir > 0 ? "good" : "bad"}">${t.dir > 0 ? "Long" : "Short"}</span></span><small>${tm(t.t1)} · ${HOW[t.how] || "Closed"}</small></span>
+    h += `<button class="trade" data-act="trade" data-id="${esc(t.id)}"><span class="l"><span><b>${esc(sym(t.symbol))}</b> <span class="${t.dir > 0 ? "good" : t.dir < 0 ? "bad" : ""}">${t.dir > 0 ? "Long" : t.dir < 0 ? "Short" : "Grid"}</span></span><small>${tm(t.t1)} · ${HOW[t.how] || "Closed"}</small></span>
       <span class="r">${money(t.usdt)}<small>${t.result == null ? "" : "ROI " + pct(t.result, 2)}</small></span></button>`;
   }
   return h + `</div>`;
@@ -723,6 +756,14 @@ function log(s) {
 function tradeSheet(id) {
   const t = (S.trades || []).find(x => x.id === id);
   if (!t) return;
+  if (t.how === "grid") {
+    const g = t.grid || {};
+    return openSheet(`<h3>${esc(sym(t.symbol))} grid · ${money(t.usdt)}</h3>
+      <div class="kv"><span>Ran</span><b>${tm(t.t0)} to ${tm(t.t1)}</b></div><div class="kv"><span>Range</span><b>${px(g.lo)} to ${px(g.hi)}</b></div>
+      <div class="kv"><span>Round trips</span><b>${g.rounds || 0}</b></div><div class="kv"><span>Why it stopped</span><b>${esc(g.why || "")}</b></div>
+      <div class="kv"><span>Fees</span><b>${n(t.fees || 0)} USDT</b></div><div class="kv"><span>Result after fees</span><b>${money(t.usdt)}</b></div>
+      <p class="sub">${esc(t.rule)}. The result includes closing what the grid held when it stopped${g.why === "changed or switched off" || g.why === "out of step" ? " (here it was not closed: that position stayed open as your own)" : ""}.</p><div class="acts"><button data-act="cancel">Close</button></div>`);
+  }
   const side = t.dir > 0 ? "long" : "short";
   const row = (a, b, c) => `<div class="item"><div class="l"><div class="t">${a}</div><div class="sub">${b}</div></div><div class="r"><div><b>${c}</b></div></div></div>`;
   let h = `<h3>${esc(sym(t.symbol))} ${cap1(side)} · ${money(t.usdt)}</h3>`;
@@ -972,6 +1013,48 @@ function editStrategy(x) {
             v => cmd("strategy_set", {id: x.id, fields: v}));
 }
 
+let BT = null, btTimer = 0;
+function backtestSheet(x, r) {
+  const res = r && r.result, err = r && r.error, run = r && r.running;
+  let h = `<h3>Backtest · ${esc(x.name)}</h3><p>Runs this strategy, with its settings as saved now, over past ${esc(EXN())} 5-minute candles on a practice account with your current balance and fees. No orders are placed. The past does not repeat exactly: use it to compare settings, not as a promise.</p>`;
+  if (run) h += `<p><b>${esc(r.step || "working")}…</b> ${Math.round(100 * (r.progress || 0))}%</p><div class="bar"><i style="width:${Math.round(100 * (r.progress || 0))}%"></i></div>`;
+  if (err) h += `<p class="bad">${esc(err)}</p>`;
+  if (res) {
+    const kv = (k, v) => `<div class="kv"><span>${esc(k)}</span><b>${v}</b></div>`;
+    h += `<h4 class="grp">Last ${res.days} days · ${esc(sym(res.symbol))}</h4>`
+      + kv("Result", `${money(res.pnl)} (${pct(res.pct, 1)})`) + kv("Balance", `${n(res.start, 0)} → ${n(res.end, 0)} USDT`)
+      + kv("Biggest drop from a high", pct(-res.max_dd, 1))
+      + (res.grid ? kv("Grids / round trips", `${res.grid.grids} / ${res.grid.rounds}`) : kv("Trades", `${res.trades} · ${res.won} won · ${res.liquidations} liquidated`))
+      + kv("Best / worst", `${signed(res.best)} / ${signed(res.worst)} USDT`) + kv("Fees", n(res.fees) + " USDT")
+      + (res.open.length ? kv("Still open at the end", `${res.open.map(o => o.side).join(", ")} · ${signed(res.open_pnl)} USDT unrealized`) : "")
+      + kv(`${sym(res.symbol)} itself`, `${px(res.hold_from)} → ${px(res.hold_to)} (${pct(res.hold, 1)})`)
+      + (Object.keys(res.hows).length ? `<div class="sub">How trades ended: ${Object.entries(res.hows).map(([k, v]) => `${esc(k)} ${v}`).join(" · ")}</div>` : "")
+      + (res.curve.length > 2 ? spark(res.curve.map(c => c[1])) : "");
+  }
+  h += `<div class="acts"><button data-act="cancel">Close</button>${[7, 14, 30].map(dd => `<button class="${dd === 30 ? "pri" : ""}" data-act="bt-run" data-id="${esc(x.id)}" data-days="${dd}"${run ? " disabled" : ""}>${dd} days</button>`).join("")}</div>`;
+  openSheet(h);
+  BT = x.id;
+}
+function spark(v) {
+  const lo = Math.min(...v), hi = Math.max(...v), w = 300, hgt = 60, sx = i => (i / (v.length - 1)) * w, sy = y => hgt - 4 - (hi > lo ? (y - lo) / (hi - lo) : 0.5) * (hgt - 8);
+  return `<svg viewBox="0 0 ${w} ${hgt}" style="width:100%;height:60px;margin-top:8px"><polyline fill="none" stroke="currentColor" stroke-width="1.5" points="${v.map((y, i) => sx(i).toFixed(1) + "," + sy(y).toFixed(1)).join(" ")}"/></svg>`;
+}
+async function backtestRun(id, days) {
+  const r = await post("api/backtest", {id, days});
+  if (r.status === 401) return showLogin(r.body);
+  if (r.status !== 200) return toast(r.body.error || "could not start", true);
+  backtestPoll(id);
+}
+async function backtestPoll(id) {
+  clearTimeout(btTimer);
+  let r;
+  try { r = await (await fetch("api/backtest", {cache: "no-store", credentials: "same-origin"})).json(); } catch (e) { return toast("no connection to the bot", true); }
+  const x = strat(id);
+  if (!x || BT !== id || $("sheet").hidden) return;
+  backtestSheet(x, r);
+  if (r.running) btTimer = setTimeout(() => backtestPoll(id), 1500);
+}
+
 function addStrategy() {
   let h = `<h3>Add strategy</h3><p>Pick the type. On the next screen a preset fills in fast (5m), medium (15m) or slow (1d) settings. A new strategy starts as signals only: its signals are tracked and no orders are placed until you press Start auto-trade or switch a pair on with it.</p>`;
   for (const [id, k] of Object.entries(META.kinds)) {
@@ -984,7 +1067,7 @@ function newStrategy(kind) {
   const k = META.kinds[kind], vals = {};
   for (const [f, d] of Object.entries(META.fields)) vals[f] = d.default;
   vals.name = k.label.split(" (")[0] + " BTC";
-  if (k.presets && (kind === "ladder" || kind === "signal_ladder")) Object.assign(vals, {risk_pct: 0.2}, k.presets[0].fields);
+  if (k.presets && (kind === "ladder" || SLAD.includes(kind) || kind === "grid")) Object.assign(vals, {risk_pct: 0.2}, k.presets[0].fields);
   formSheet(k.label, `<p>${esc(k.about)}</p>` + presetsHtml(kind), strategyKeys(kind), vals, descsFor(kind), "Add (signals only)",
             v => cmd("strategy_add", {fields: Object.assign(v, {kind})}));
 }
@@ -1044,6 +1127,12 @@ const ACTIONS = {
               ["ntfy_topic"], {ntfy_topic: cur || rnd}, PROGRAM, "Save", v => call("api/app", v));
   },
   "a-test": () => call("api/alert-test", {}),
+  "a-report": () => formSheet("Daily report", `<p>One message a day with your balance and how the day went. Empty = off.</p>`, ["daily_report"],
+              {daily_report: APPSET.alerts.daily_report || ""}, PROGRAM, "Save", v => call("api/app", {daily_report: v.daily_report || ""})),
+  "a-url": () => openSheet(`<h3>Address the alert buttons open</h3><p>The address you open the app at away from home, e.g. https://bot.yoursite.com. A tap on an alert opens it; Advisor alerts get Open long / Open short buttons that open the order form for that pair. You still review and confirm every order in the app.</p>
+      <label class="f">App address<input id="au" value="${esc(APPSET.alerts.app_url || "")}" placeholder="https://bot.example.com" autocapitalize="off" spellcheck="false"></label>
+      <label class="f">Your app password<input type="password" id="kp" autocomplete="current-password"></label>${acts("Save")}`,
+      () => call("api/app", {app_url: $("au").value, password: $("kp").value})),
   "a-off": () => confirmSheet("Turn phone alerts off?", "The bot stops pushing alerts. The log in the app is not affected.", "Turn off", () => call("api/app", {ntfy_topic: ""}), true),
   "p-edit": () => formSheet("Fees and timing", `<p>Fees are used by Demo mode and by the signal stats. Changing fees or the check interval restarts the bot (a few seconds).</p>`,
               ["taker", "maker", "slippage", "funding_per_day", "poll_seconds", "session_hours", "heartbeat_url"],
@@ -1109,6 +1198,8 @@ const ACTIONS = {
   closeall: () => confirmSheet("Close all positions?", "All positions are closed at market price. Strategies pause until you press Resume.", "Close all", () => cmd("close_all"), true),
   close: d => confirmSheet("Close this position?", `${sym(d.symbol)} ${d.side} is closed at market price.`, "Close", () => cmd("close", {symbol: d.symbol, side: d.side}), true),
   "s-edit": d => editStrategy(strat(d.id)),
+  bt: async d => { backtestSheet(strat(d.id)); try { const r = await (await fetch("api/backtest", {cache: "no-store", credentials: "same-origin"})).json(); if (r.id === d.id && (r.running || r.result || r.error)) backtestPoll(d.id); } catch (e) { /* nothing yet */ } },
+  "bt-run": d => backtestRun(d.id, +d.days),
   "s-add": () => addStrategy(),
   "s-new": d => newStrategy(d.kind),
   preset: d => applyPreset(d.kind, +d.i),
@@ -1175,7 +1266,7 @@ document.addEventListener("click", e => {
   if (el && ACTIONS[el.dataset.act]) ACTIONS[el.dataset.act](el.dataset);
 });
 document.addEventListener("input", e => { if (e.target.dataset && e.target.dataset.k && !$("sheet").hidden) syncCalc(); });
-document.addEventListener("change", e => { if (e.target.id === "f_size_mode" || e.target.id === "f_floor_on" || e.target.id === "f_flip_on" || e.target.id === "f_tp_auto") syncForm(); if (e.target.classList && e.target.classList.contains("of")) ofSync(); });
+document.addEventListener("change", e => { if (e.target.id === "f_size_mode" || e.target.id === "f_floor_on" || e.target.id === "f_flip_on" || e.target.id === "f_tp_auto" || e.target.id === "f_grid_auto") syncForm(); if (e.target.classList && e.target.classList.contains("of")) ofSync(); });
 document.addEventListener("input", e => { if (e.target.classList && e.target.classList.contains("of")) { if (e.target.id === "of_amount" && OF) OF.all = false; ofSync(); } });
 document.addEventListener("keydown", e => {
   if (e.key === "Escape" && !$("sheet").hidden) return closeSheet();

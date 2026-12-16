@@ -114,3 +114,4 @@ button.long.solid,button.short.solid{color:#fff;border-color:transparent}
 .item .r .k{margin-bottom:2px}
 nav button.on{border-top-color:var(--bar)}
 .tag.live{font-weight:600}
+.bar{height:6px;background:var(--line);border-radius:99px;overflow:hidden;margin:6px 0 10px}.bar i{display:block;height:100%;background:var(--bar)}

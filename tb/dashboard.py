@@ -19,6 +19,7 @@ import json
 import sys
 import socket
 import os
+import re
 import secrets
 import threading
 import time
@@ -157,16 +158,22 @@ def make_handler(app, auth):
                 name, ctype = STATIC[path]
                 with open(os.path.join(WEB, name), "rb") as f:
                     return self._send(200, f.read(), ctype)
-            if path not in ("/api/status", "/api/meta", "/api/keys", "/api/app", "/api/report", "/review", "/api/update"):
+            if path not in ("/api/status", "/api/meta", "/api/keys", "/api/app", "/api/report", "/review", "/api/update", "/api/backtest"):
                 return self._json(404, {"error": "not found"})
             if path in ("/api/report", "/review") and self._local():   # the review page: read-only, no keys in it, and without a password
                 return self._json(200, app.report() if hasattr(app, "report") else app.status())   # only for a browser on the bot's own computer
             if not self._authed():
                 return self._signin()
+            host = (self.headers.get("Host") or "").strip().lower()
+            if (path == "/api/status" and not self._local() and (self.headers.get("X-Forwarded-Proto") or "").lower() == "https"
+                    and re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", host) and hasattr(app, "learn_url")):
+                app.learn_url("https://" + host)                  # where the buttons on phone alerts should open the app
             if path == "/api/meta":
                 return self._json(200, core.meta())
             if path in ("/api/report", "/review"):                # elsewhere the review page needs the same sign-in as everything else
                 return self._json(200, app.report() if hasattr(app, "report") else app.status())
+            if path == "/api/backtest":
+                return self._json(200, app.backtest_status() if hasattr(app, "backtest_status") else {})
             if path == "/api/update":
                 try:
                     return self._json(200, app.update_check())
@@ -239,7 +246,7 @@ def make_handler(app, auth):
             if path == "/api/logout":
                 return self._json(200, {"ok": True}, (self._cookie("", 0),))
             if path not in ("/api/cmd", "/api/keys/set", "/api/keys/remove", "/api/mode", "/api/password", "/api/app", "/api/alert-test", "/api/reset-mode",
-                            "/api/exchange", "/api/update"):
+                            "/api/exchange", "/api/update", "/api/backtest"):
                 return self._json(404, {"error": "not found"})
             if not self._authed():
                 return self._signin()
@@ -255,6 +262,12 @@ def make_handler(app, auth):
                     return self._json(200, {"ok": True, "msg": "every device was signed out"})
                 return self._json(200, app.submit(name, args))
 
+            if path == "/api/backtest":                           # reads past candles and runs on the practice exchange: places nothing
+                try:
+                    return self._json(200, {"ok": True, "msg": app.backtest_start(str(body.get("id") or ""), body.get("days") or 0)})
+                except (ValueError, TypeError) as e:
+                    return self._json(400, {"error": str(e)})
+
             if path == "/api/alert-test":
                 try:
                     return self._json(200, {"ok": True, "msg": app.test_alert()})
@@ -263,9 +276,9 @@ def make_handler(app, auth):
                 except Exception as e:
                     return self._json(502, {"error": f"the alert service could not be reached ({type(e).__name__})"})
             if path == "/api/app":
-                allowed = {"ntfy_topic", "heartbeat_url", "fees", "poll_seconds", "home_network", "session_hours", "port", "update_repo"}
+                allowed = {"ntfy_topic", "heartbeat_url", "app_url", "daily_report", "fees", "poll_seconds", "home_network", "session_hours", "port", "update_repo"}
                 ch = {k: v for k, v in body.items() if k in allowed}
-                if "home_network" in ch or "port" in ch or "update_repo" in ch:   # who can reach the app, where updates come from: private channel and password
+                if "home_network" in ch or "port" in ch or "update_repo" in ch or "app_url" in ch:   # who can reach the app, where updates come from: private channel and password
                     if not self._private():
                         return self._json(403, {"error": NOT_HERE})
                     if not self._again(body.get("password", "")):

@@ -1,4 +1,4 @@
-# Trading bot v2.26 (WEEX)
+# Trading bot v2.27 (WEEX)
 
 A trading bot that runs on your own computer and a control app you open on your phone or desktop.
 
@@ -11,6 +11,7 @@ A trading bot that runs on your own computer and a control app you open on your 
 - **Top 10 coins by volume** with an On/Off button each, and fast (5-minute) settings on every signal strategy. See section 4.
 - **Signal ladder** (new in v2.6): enters long or short when the fast signals agree, with the TP and the next DCA order resting on the exchange as limit orders, sized by each coin's volatility. See section 4.
 - **Review page** (new in v2.6): one read-only address with everything the bot has done, for a second pair of eyes. See section 8b.
+- **New in v2.27**: tools for sideways markets and for checking settings before using them. **Grid** strategy (limit orders on every step of a price range), **Range reversal** strategy (buy the bottom / sell the top of a range), a **range filter** and a **max loss per trade** on the signal ladder, a **Backtest** button on each strategy, a **daily P&L report**, and **Open long / Open short buttons** on Advisor alerts. Every new setting has a plain explanation under it in the app. See "Sideways markets" and "Backtest" in section 4, and "Phone alerts" in section 2.
 - **New in v2.26**: Install (one-tap update) no longer uses a script or a window. The running WeexBot.exe is renamed WeexBot.exe.old (Windows allows that), the checked new version is copied in under its name and started; it waits for the old one to close (ending it after 30 seconds if it is still there), starts, deletes WeexBot.exe.old and sends a phone alert "updated: the bot is running v...". Every build now tests a real update on Windows before the version is published. (v2.23 to v2.25 could hang on a black "find" window: install v2.26 by hand once.)
 - **New in v2.25**: the bot asks WEEX for **isolated margin, combined mode** when it sets up a pair. In separated mode WEEX keeps every fill as its own position, so a TP or close order for the whole size is refused ("-1140 Parameter validation failed"). If WEEX still shows a pair as separated, the bot sends one alert naming the pair (again after 6 hours if it is still separated) and reads the separate positions as one.
 - **New in v2.24**: updates come from `Poker-Manager-APP/WeexBot` without setting anything: Settings > Program version > Check for update works out of the box.
@@ -206,6 +207,11 @@ Futures tab > **Turn Advisor on**. The header reads LIVE · ADVISOR and a card a
 - The same side is not sent again while the signals keep agreeing, or within 30 minutes after the last one for that strategy. The other side is sent at once.
 - "Near the top" = in the top 20% of the last 24 h of 15-minute closes; "near the bottom" = the bottom 20%.
 - The off switch overrides Advisor: off sends nothing. Advisor stays on after a restart until you turn it off.
+
+### Phone alerts: daily report and buttons (v2.27)
+
+- **Daily report**: at 21:00 by default (this computer's clock), one message: balance and its change since the last report, the day's closed trades with their result after fees per strategy, open positions, running grids, Advisor signals. Change the time or turn it off: Settings > Phone alerts > Daily report.
+- **Buttons**: once you have opened the app through your tunnel address (https://...), the bot remembers that address. Then a tap on any alert opens the app, and each Advisor alert has **Open long** / **Open short** (opens the order form for that pair; you still review and confirm) and **Open the app**. Change the address: Settings > Phone alerts > Button address (needs your password).
 
 ### Manual orders
 
@@ -436,6 +442,33 @@ How it goes: the close is one check, the open the next one after the exchange sh
 
 **Paused, switched off, deleted.** Paused: nothing new starts; the resting orders of an open trade stay and its TP still follows the average. "Stop auto-trade" on the card, or Off in the top-10 list, in the middle of a trade: that trade finishes on its own, no new one starts. "Turn off", "Delete" or a change to the strategy's settings (other than the same-direction wait) in the middle of a trade: its DCA orders are removed, the position keeps its TP order, and from there it is yours to manage.
 
+### Sideways markets (v2.27)
+
+Words used below:
+- **Range**: the lowest to the highest price over a stretch of time, e.g. the last 48 hours.
+- **Grid**: limit orders spread over a range, one on each step. Every time the price goes down one step and back up, one buy and one sell fill: one **round trip**, earning one step minus two maker fees.
+- **Arithmetic** spacing: the same price gap between steps (100, 105, 110, 115...). Good for a narrow range.
+- **Geometric** spacing: the same % gap between steps (100, 105, 110.25, 115.76...). Every step earns the same %, at the bottom as at the top. Good for a wide range or a volatile coin. The default.
+- **Neutral** grid: buys below the price, sells short above it; holds nothing at the start. **Long** grid: buys the steps above the price at the start and sells each one step higher; for a range that leans up. **Short** grid: the mirror.
+- **Bollinger Bands**: a band 2 standard deviations either side of the 20-candle average. A close outside it means the price is stretched (range reversal) or breaking out (grid trend pause).
+- **RSI**: 0 to 100; low (35 and under here) means it fell fast (oversold), high means it rose fast (overbought).
+
+**Grid strategy.** Set the range by hand (lowest and highest price) or let the bot take it from the last 6 to 168 hours ("auto range"). Pick the number of grids (2 to 100), the spacing, and what happens when the price leaves the range:
+- *Pause until it comes back* (default): orders come off, what the grid bought stays, everything goes back on when the price is inside again.
+- *Close and start a new range*: orders come off, the position is closed at market, the grid is filed in Position history, and with auto range a new grid starts on the new range after the cooldown.
+- *Keep everything as it is*: nothing changes.
+*Pause in a trend* (optional): when two 15-minute closes in a row are outside the Bollinger Bands, the bot takes the opening orders off and keeps the take-profit orders, then puts them back when the price settles. The margin budget is split evenly over the orders; the bot lowers the leverage if a grid filled all the way to its end could otherwise be liquidated, and refuses to start a grid whose orders are under the exchange's min. order size or whose step is not wider than the two maker fees. The card shows the range, the next buy and sell, the round trips and the profit after fees. Editing a grid takes its orders off; what it holds stays as your position.
+
+**Range reversal strategy.** Opens long only when all three agree: the price is in the bottom 20% of its 24-hour range, the 15-minute RSI is 35 or under, and the last 15-minute close is at or below the lower Bollinger Band (short: the mirror). Then it runs like the signal ladder: TP and DCA orders resting on WEEX, one DCA order at a time.
+
+**Range filter (signal ladder).** 0% = off. At 20%: no long while the price is in the top 20% of its 24-hour range, no short in the bottom 20%. This is the "longs at the top of an obvious range" filter.
+
+**Max loss per trade (signal ladder, range reversal).** 0% = off. At 30%: the trade is closed at market once its loss after fees reaches 30% of its margin budget, DCA orders included.
+
+### Backtest (v2.27)
+
+Each strategy card has **Backtest**: 7, 14 or 30 days. The bot downloads that stretch of WEEX 5-minute candles (plus 4 days before it, so the signals have history) and runs the strategy, with its saved settings, on a practice account with your current balance and fees. The same code that trades decides; inside each 5-minute candle the price visits open, low, high, close (down candle: open, high, low, close). It shows the result and %, the biggest drop from a high, trades won and liquidated (grids: grids and round trips), best and worst trade, fees, what was still open at the end, and the coin's own move over the same days. No orders are placed. Not for Drop reversal (needs 1-minute candles) or AI decisions.
+
 ### Speed: fast, medium, slow
 
 Every signal strategy has presets at the top of its form. One tap fills in 5-minute candles (fast), 15-minute candles (medium) or daily candles (slow); fast and medium also switch "Long only" off so the strategy shorts as well.
@@ -639,6 +672,9 @@ python tests/test_refused.py      an order the exchange refuses: the other order
 python tests/test_update.py      one-tap updates: the release check, the checksum, the swap script, the update source
 python tests/test_advisor.py     Advisor: the messages, the repeats, nothing placed, what still works
 python tests/test_dca_one.py      one DCA order at a time: what rests on the exchange, fills, fast moves, the switch, manual positions
+python tests/test_grid.py         the grid: orders on every step, fills, long/short grids, leaving the range, trend pause, edits
+python tests/test_range_tools.py  range filter, max loss per trade, range reversal, Open long / Open short on Advisor alerts
+python tests/test_extras.py       daily report, alert buttons, the app's address, backtest
 python tests/test_market.py       the market picture, against Coinalyze's documented answers
 ```
 

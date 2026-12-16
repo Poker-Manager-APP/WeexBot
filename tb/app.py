@@ -10,28 +10,42 @@ Files in the settings folder
     state_weex_<mode>.json   the same for WEEX: each exchange keeps its own books
     bot.log           what would otherwise be printed (only when started as a program without a console)
 """
+import copy
 import json
 import os
 import re
 import shutil
 import threading
 import time
+import urllib.parse
 import urllib.request
 
 from . import ai, core, dashboard, market
 from . import vault as vaultmod
 from .exchange import WeexExchange, PaperExchange, LiveFeed, EXCHANGES
-from . import update, __version__
+from . import backtest, update, __version__
 
 MODES = ("paper", "dry_run", "live")
 
 
-def notifier(topic, exchange="WEEX"):
+def notifier(topic, exchange="WEEX", app_url=""):
+    """Sends phone alerts through ntfy. With the app's address known, a tap on the alert opens the app, and `actions`
+    become buttons: (label, what to open) pairs, e.g. ("Open long", "order=BTC/USDT:USDT&side=long") opens the order form."""
     if not topic:
         return None
+    base = (app_url or "").rstrip("/")
 
-    def send(kind, msg):
-        req = urllib.request.Request(f"https://ntfy.sh/{topic}", data=msg.encode(), headers={"Title": f"Trading bot ({exchange}): {kind}"})
+    def send(kind, msg, actions=None):
+        h = {"Title": f"Trading bot ({exchange}): {kind}"}
+        if base:
+            h["Click"] = base + "/"
+            if actions:
+                btns = []
+                for label, what in actions[:3]:
+                    q = "&".join(f"{k}={urllib.parse.quote(v, safe='')}" for k, v in (x.split("=", 1) for x in what.split("&") if "=" in x))
+                    btns.append(f"view, {re.sub(r'[,;]', ' ', label)}, {base}/" + (f"#{q}" if q else ""))
+                h["Actions"] = "; ".join(btns)
+        req = urllib.request.Request(f"https://ntfy.sh/{topic}", data=msg.encode(), headers=h)
         urllib.request.urlopen(req, timeout=10).read()
     return send
 
@@ -155,8 +169,21 @@ class App:
     def set_app_settings(self, ch):
         """ch may hold: ntfy_topic, heartbeat_url, fees {..}, poll_seconds, home_network, session_hours. Returns what was done."""
         d, done, restart_bot, restart_web = self._local(), [], False, False
-        if "ntfy_topic" in ch or "heartbeat_url" in ch:
+        if any(k in ch for k in ("ntfy_topic", "heartbeat_url", "app_url", "daily_report")):
             al = dict(d.get("alerts") or {})
+            if "app_url" in ch:
+                u = str(ch["app_url"]).strip().rstrip("/")
+                if u and not re.fullmatch(r"https://[A-Za-z0-9.-]+(:\d+)?", u):
+                    raise ValueError("the app's address must look like https://bot.example.com")
+                al["app_url"] = u
+                done.append("alert buttons open " + (u or "nothing"))
+            if "daily_report" in ch:
+                r = str(ch["daily_report"]).strip()
+                m = re.fullmatch(r"(\d{1,2}):(\d{2})", r)
+                if r and not (m and int(m[1]) < 24 and int(m[2]) < 60):
+                    raise ValueError("the daily report time is written like 21:00 (24-hour clock), or left empty for off")
+                al["daily_report"] = f"{int(m[1]):02d}:{m[2]}" if r else ""
+                done.append("daily report " + (f"at {al['daily_report']}" if r else "off"))
             if "ntfy_topic" in ch:
                 t = str(ch["ntfy_topic"]).strip()
                 if t and not re.fullmatch(r"[A-Za-z0-9_-]{12,64}", t):
@@ -230,12 +257,71 @@ class App:
         if self.cfg is not None:
             self.cfg["alerts"] = cfg["alerts"]                      # alerts take effect at once
         if self.bot:
-            self.bot.notify = notifier(cfg["alerts"]["ntfy_topic"], EXCHANGES[self.exchange()]["name"])
+            self.bot.notify = notifier(cfg["alerts"]["ntfy_topic"], EXCHANGES[self.exchange()]["name"], cfg["alerts"].get("app_url", ""))
         if restart_bot:
             self.restart.set()
         if restart_web and self.server:
             threading.Thread(target=self._reserve, daemon=True).start()
         return "; ".join(done)
+
+    # ---- backtest: one strategy over past candles, on a side thread
+    def backtest_status(self):
+        b = getattr(self, "_bt", None) or {}
+        return {k: b.get(k) for k in ("running", "step", "progress", "result", "error", "id", "days", "name")}
+
+    def backtest_start(self, sid, days):
+        bot = self.bot
+        if not bot:
+            raise ValueError("the bot is not running yet")
+        if (getattr(self, "_bt", None) or {}).get("running"):
+            raise ValueError("a backtest is already running")
+        s = next((x for x in bot.S["strategies"] if x["id"] == sid), None)
+        if not s:
+            raise ValueError("that strategy is gone")
+        if s["kind"] not in backtest.CAN:
+            raise ValueError(f"a backtest does not work for {core.KIND_INFO[s['kind']]['label']}")
+        days = int(days)
+        if days not in (7, 14, 30):
+            raise ValueError("pick 7, 14 or 30 days")
+        eq = ((bot.status or {}).get("account") or {}).get("equity") or bot.S["account"]["base_stake_usdt"]
+        job = self._bt = {"running": True, "step": "getting candles", "progress": 0.0, "id": sid, "days": days, "name": s["name"], "result": None, "error": None}
+        args = (copy.deepcopy(s), days, float(eq), copy.deepcopy(bot.S["guard"]), dict(self.cfg["fees"]))
+        threading.Thread(target=self._bt_run, args=(job,) + args, daemon=True).start()
+        return f"backtest of {s['name']} over {days} days started"
+
+    def _bt_run(self, job, s, days, eq, guard, fees):
+        try:
+            sym = s["symbol"]
+            if getattr(self, "_bt_feed", None) is None:
+                self._bt_feed = self._paper_feed()                    # its own connection: the bot's is left alone
+            f = self._bt_feed
+            now_ms = int(time.time() // 300 * 300 * 1000)
+            since = now_ms - (days + backtest.WARMUP_DAYS) * 86_400_000
+            c = getattr(self, "_bt_cache", {}).get(sym)
+            if c and c[1] <= since and time.time() - c[0] < 1800:
+                m5 = [r for r in c[2] if r[0] >= since]
+            else:
+                m5 = f.history(sym, "5m", since, now_ms, lambda x: job.update(progress=0.5 * x))
+                self._bt_cache = {sym: (time.time(), since, m5)}
+            if len(m5) < (backtest.WARMUP_DAYS + 1) * 288 * 0.9:
+                raise ValueError(f"{self.exchange_info().get('name', 'the exchange')} gave too few candles for {core._pair(sym)} ({len(m5)})")
+            job.update(step="running the strategy", progress=0.5)
+            job["result"] = backtest.run(s, m5, eq, guard, fees, f.contract_size(sym), getattr(f, "min_usdt", None),
+                                         progress=lambda x: job.update(progress=0.5 + 0.5 * x))
+        except Exception as e:
+            job["error"] = f"{type(e).__name__}: {str(e)[:200]}"
+        finally:
+            job.update(running=False, step="done", progress=1.0)
+
+    def learn_url(self, url):
+        """The address the app was opened at through the tunnel, kept for the buttons on phone alerts when none is set."""
+        if self.cfg is None or (self.cfg["alerts"].get("app_url") or getattr(self, "_learned", None) == url):
+            return
+        self._learned = url
+        try:
+            self.set_app_settings({"app_url": url})
+        except Exception:
+            pass
 
     def _reserve(self):
         time.sleep(0.6)                                             # let the answer to this request go out first
@@ -251,10 +337,12 @@ class App:
         return f"{self.mode} is being reset to the built-in defaults"
 
     def test_alert(self):
-        topic = self.load_cfg()["alerts"]["ntfy_topic"]
-        if not topic:
+        al = self.load_cfg()["alerts"]
+        if not al["ntfy_topic"]:
             raise ValueError("phone alerts are off: set them up first")
-        notifier(topic, EXCHANGES[self.exchange()]["name"])("test", "Test alert from your trading bot. If you can read this on your phone, alerts work.")
+        notifier(al["ntfy_topic"], EXCHANGES[self.exchange()]["name"], al.get("app_url", ""))(
+            "test", "Test alert from your trading bot. If you can read this on your phone, alerts work."
+            + (" The button opens the app." if al.get("app_url") else ""), [("Open the app", "")])
         return "test alert sent"
 
     # ---- keys
@@ -306,7 +394,7 @@ class App:
         k = self.vault.key("anthropic")
         if self.feed is None:
             self.feed = self._start_market(self.vault.key("coinalyze"))
-        bot = core.Bot(cfg, ex, state_path, notify=notifier(cfg["alerts"]["ntfy_topic"], prof["name"]), ask=ai.make_ask(k) if k else None,
+        bot = core.Bot(cfg, ex, state_path, notify=notifier(cfg["alerts"]["ntfy_topic"], prof["name"], cfg["alerts"].get("app_url", "")), ask=ai.make_ask(k) if k else None,
                        ai_async=True, market=self.feed)
         if mode != "paper" and prof["can_bank"]:
             b = bot.S["bank"]

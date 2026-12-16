@@ -178,6 +178,9 @@ class WeexExchange:
         """The last price already in hand for this market, without asking the exchange. None when there is none yet."""
         return self._quotes().tick.get(symbol)
 
+    def history(self, symbol, timeframe, since_ms, until_ms, progress=None):
+        return _history(self.x, symbol, timeframe, since_ms, until_ms, progress)
+
     def _quotes(self):
         if not hasattr(self, "_qc"):
             self._qc = _Quotes()
@@ -279,6 +282,20 @@ class WeexExchange:
         """The smallest order this market accepts, in USDT at `price`."""
         m = self.x.market(symbol)
         return max(_min_coins(m, 1.0) * price, _min_cost(m))
+
+    def contract_size(self, symbol):
+        return self._step(symbol)
+
+    def order_filled(self, symbol, order_id):
+        """True when the order filled, False when it was cancelled without filling, None while it is open or not known yet."""
+        o = self.x.fetch_order(str(order_id), symbol)
+        status = str(o.get("status") or "").lower()
+        amount, filled = float(o.get("amount") or 0), float(o.get("filled") or 0)
+        if status == "closed" or (amount > 0 and filled >= amount * 0.999):
+            return True
+        if status in ("canceled", "cancelled", "rejected", "expired"):
+            return False
+        return None
 
     def open_orders(self, symbols):
         """The orders resting on WEEX for these markets (read-only): the regular ones, and the stop orders, which WEEX lists apart."""
@@ -433,6 +450,7 @@ class PaperExchange:
                 elif (o["side"] == "long" and px >= o["price"]) or (o["side"] == "short" and px <= o["price"]):
                     self.s["limits"].remove(o)
                     self._close(k, o["contracts"], o["price"], self.MAKER)
+                    self._filled(o)
                 continue
             if (o["side"] == "long" and px <= o["price"]) or (o["side"] == "short" and px >= o["price"]):
                 self.s["limits"].remove(o)
@@ -440,6 +458,7 @@ class PaperExchange:
                     self._add(o["symbol"], o["side"], o["contracts"], o["price"], self.MAKER)
                     self._attach(k, o)
                     self.s["fills"] = self.s.get("fills", 0) + 1
+                    self._filled(o)
                 except ValueError:
                     pass                                             # no margin left: the exchange would reject it
         for o in list(self.s["triggers"]):                           # trigger orders become market orders when the price gets there
@@ -574,6 +593,22 @@ class PaperExchange:
         self.s["orders"] += 1
         return {"id": f"paper-{self.s['orders']}", "contracts": contracts}
 
+    def contract_size(self, symbol):
+        return self.feed.contract_size(symbol)
+
+    def order_filled(self, symbol, order_id):
+        oid = str(order_id)
+        if oid in self.s.get("filled_ids", []):
+            return True
+        if any(o.get("id") == oid for o in self.s["limits"] + self.s["triggers"]):
+            return None
+        return False
+
+    def _filled(self, o):
+        ids = self.s.setdefault("filled_ids", [])
+        ids.append(o.get("id"))
+        del ids[:-2000]
+
     def place_limit(self, symbol, side, usdt, price):
         cs = self.feed.contract_size(symbol)
         contracts = math.floor(usdt / (price * cs))
@@ -700,6 +735,21 @@ class PaperExchange:
         return {"id": f"paper-w{len(self.s['withdrawn'])}"}
 
 
+def _history(x, symbol, timeframe, since_ms, until_ms, progress=None):
+    """Candles [t, open, high, low, close, volume] from since_ms to until_ms, fetched in pages (WEEX gives 100 at a time)."""
+    dur = int(x.parse_timeframe(timeframe) * 1000)
+    out, t = [], int(since_ms)
+    while t < until_ms:
+        rows = x.fetch_ohlcv(symbol, timeframe, t, 100)
+        rows = sorted((r for r in rows if t <= r[0] < until_ms), key=lambda r: r[0])
+        if rows:
+            out += [[int(r[0]), float(r[1]), float(r[2]), float(r[3]), float(r[4]), float(r[5] or 0)] for r in rows if not out or r[0] > out[-1][0]]
+        t += 100 * dur
+        if progress:
+            progress(min(1.0, (t - since_ms) / max(1, until_ms - since_ms)))
+    return out
+
+
 class LiveFeed:
     """Public market data of the chosen exchange for paper mode. Needs no API key."""
 
@@ -721,6 +771,9 @@ class LiveFeed:
     def peek_price(self, symbol):
         """The last price already in hand for this market, without asking the exchange. None when there is none yet."""
         return self._quotes().tick.get(symbol)
+
+    def history(self, symbol, timeframe, since_ms, until_ms, progress=None):
+        return _history(self.x, symbol, timeframe, since_ms, until_ms, progress)
 
     def _quotes(self):
         if not hasattr(self, "_qc"):
