@@ -1,6 +1,6 @@
 # Builds WeexBot.exe on a Windows machine at GitHub and attaches it to the run as a download.
-# A published release (tag like v2.24) gets the built WeexBot.exe and its SHA-256 file attached: the bot's
-# "Check for update" reads those.
+# A push to main with a new version number in tb/__init__.py publishes that version as a release (v2.24 ...),
+# with the built WeexBot.exe and its SHA-256 file attached: the bot's "Check for update" reads those.
 name: Build Windows program
 on:
   workflow_dispatch:
@@ -57,3 +57,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "${{ github.event.release.tag_name }}" dist\WeexBot.exe dist\WeexBot.exe.sha256 --clobber --repo "${{ github.repository }}"
+      - name: Publish this version if it is new
+        if: github.event_name == 'push'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = python -c "import tb; print(tb.__version__)"
+          gh release view "v$v" --repo "${{ github.repository }}" *> $null
+          if ($LASTEXITCODE -eq 0) { "v$v is already published: nothing to do"; exit 0 }
+          gh release create "v$v" dist\WeexBot.exe dist\WeexBot.exe.sha256 --target "${{ github.sha }}" --title "v$v" --notes-file RELEASE_NOTES.md --repo "${{ github.repository }}"
+          if ($LASTEXITCODE -ne 0) { throw "publishing v$v failed" }
