@@ -1,4 +1,4 @@
-# Trading bot v2.31 (WEEX)
+# Trading bot v2.32 (WEEX)
 
 A trading bot that runs on your own computer and a control app you open on your phone or desktop.
 
@@ -11,6 +11,7 @@ A trading bot that runs on your own computer and a control app you open on your 
 - **Top 10 coins by volume** with an On/Off button each, and fast (5-minute) settings on every signal strategy. See section 4.
 - **Signal ladder** (new in v2.6): enters long or short when the fast signals agree, with the TP and the next DCA order resting on the exchange as limit orders, sized by each coin's volatility. See section 4.
 - **Review page** (new in v2.6): one read-only address with everything the bot has done, for a second pair of eyes. See section 8b.
+- **New in v2.32**: grid results tell the whole story. While a grid runs, its card shows the open steps (e.g. short 5,544 USDT, -48 USDT at the price now) and the total if closed now. When a grid is switched off, edited or deleted while it holds a position, the stop message says what it still holds; that position stays open as yours, and when it is closed (in the app or on WEEX) its result is added to the grid's entry in Position history and its stats, not left out. Turning a grid off cancels only the grid's own orders.
 - **New in v2.31**: on **1000PEPE**, an order over WEEX's max order size (10,000,000) goes out in equal parts under it: the TP, closes at market (TP reached, max holding time, max loss, Close), DCA orders, and your own orders from the app. A 17,740,600 TP is sent as 2 x 8,870,300. The bot keeps every part as its own. If WEEX refuses a later part of a limit order, the parts already placed are cancelled and the alert says so. Other pairs are not split.
 - **New in v2.30**: the bot cancels only the orders it placed itself. A close order you put on a position the bot manages (a signal ladder, range reversal, or Manual + DCA), in the app or on WEEX, stays when the bot moves its TP and DCA orders after a fill or after your own add. The app now takes a limit close on such a position, shows it as your Close order (you can cancel it), and keeps the bot's own TP as the one you cannot. When WEEX leaves a position out of one answer, the bot looks again before it treats the trade as over (before, one such answer ended the trade and cancelled every order on the pair). Backtests start from your equity now.
 - **New in v2.29**: Backtest fixes and a what-if. The buy-pressure filter is left out of a backtest (there is no history of it to replay; before, a strategy with it on made no trades at all), and the result says so. A strategy that could not trade says why. A signal ladder's backtest sheet has a button to run the same 30 days with fixed % instead of units, or the other way round, without changing the strategy.

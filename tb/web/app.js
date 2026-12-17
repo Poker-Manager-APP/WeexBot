@@ -553,7 +553,10 @@ function strategyCards(s) {
       if (g && g.status !== "stopped") {
         info = `<b>Grid ${esc(word[g.status] || g.status)}${g.live ? "" : " (signals only, no orders)"}</b> · ${px(g.lo)} to ${px(g.hi)} · ${g.n} grids (${(100 * g.step).toFixed(2)}% a step, ${(100 * g.net).toFixed(2)}% after fees) · ${n(g.per, 0)} USDT an order · ${g.L}x`
              + `<br>${g.full} of ${g.cells} steps hold a position` + (g.next_buy ? ` · next buy ${px(g.next_buy)}` : "") + (g.next_sell ? ` · next sell ${px(g.next_sell)}` : "")
-             + `<br>Grid profit: <b class="${pnlc(g.profit - g.fees)}">${signed(g.profit - g.fees)} USDT</b> after fees from ${g.rounds} round trip${g.rounds === 1 ? "" : "s"} since ${tm(g.t0)} (not counting the open steps)`;
+             + `<br>Grid profit: <b class="${pnlc(g.profit - g.fees)}">${signed(g.profit - g.fees)} USDT</b> after fees from ${g.rounds} round trip${g.rounds === 1 ? "" : "s"} since ${tm(g.t0)}`;
+        const hu = (g.held || []).reduce((a, h) => a + h.upnl, 0);
+        if ((g.held || []).length) info += `<br>Open steps: ${g.held.map(h => `${h.side} ${n(h.usdt, 0)} USDT`).join(", ")} · <span class="${pnlc(hu)}">${signed(hu)} USDT</span> at the price now`
+          + ` · <b>total if closed now ${signed(g.profit - g.fees + hu)} USDT</b>`;
       } else if (g && g.restart_at) info = `Last grid stopped (${signed(g.result || 0)} USDT). A new one starts on a new range after ${tm(g.restart_at)}.`;
       else if (g) info = `Grid stopped (${signed(g.result || 0)} USDT). Edit the strategy, or turn it off and on, to start a new grid.`;
       else info = x.trade ? "Starting a grid at the next check." : "The grid runs on the bot's books (signals only) from the next check.";
@@ -764,8 +767,12 @@ function tradeSheet(id) {
     return openSheet(`<h3>${esc(sym(t.symbol))} grid · ${money(t.usdt)}</h3>
       <div class="kv"><span>Ran</span><b>${tm(t.t0)} to ${tm(t.t1)}</b></div><div class="kv"><span>Range</span><b>${px(g.lo)} to ${px(g.hi)}</b></div>
       <div class="kv"><span>Round trips</span><b>${g.rounds || 0}</b></div><div class="kv"><span>Why it stopped</span><b>${esc(g.why || "")}</b></div>
+      ${g.steps !== undefined ? `<div class="kv"><span>From its round trips</span><b>${money(g.steps)}</b></div>` : ""}
+      ${g.closed ? `<div class="kv"><span>Closing what it held when it stopped</span><b>${money(g.closed)}</b></div>` : ""}
+      ${g.left !== undefined ? `<div class="kv"><span>Closing what it left open</span><b>${money(g.left)}</b></div>` : ""}
+      ${(g.held || []).length ? `<div class="kv"><span>Still open</span><b>${g.held.map(h => `${h.side} ${n(h.usdt, 0)} USDT`).join(", ")}</b></div>` : ""}
       <div class="kv"><span>Fees</span><b>${n(t.fees || 0)} USDT</b></div><div class="kv"><span>Result after fees</span><b>${money(t.usdt)}</b></div>
-      <p class="sub">${esc(t.rule)}. The result includes closing what the grid held when it stopped${g.why === "changed or switched off" || g.why === "out of step" ? " (here it was not closed: that position stayed open as your own)" : ""}.</p><div class="acts"><button data-act="cancel">Close</button></div>`);
+      <p class="sub">${esc(t.rule)}.${(g.held || []).length ? " What it still holds stays open as your position; when it closes, its result is added here." : ""}</p><div class="acts"><button data-act="cancel">Close</button></div>`);
   }
   const side = t.dir > 0 ? "long" : "short";
   const row = (a, b, c) => `<div class="item"><div class="l"><div class="t">${a}</div><div class="sub">${b}</div></div><div class="r"><div><b>${c}</b></div></div></div>`;

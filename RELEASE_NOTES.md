@@ -1,1 +1,1 @@
-v2.31: On 1000PEPE, orders over WEEX's max order size (10,000,000) are sent in parts under it: TP, market closes, DCA orders and your own orders. Other pairs are unchanged. Includes v2.30 (the bot cancels only its own orders).
+v2.32: Grid results include what the grid holds. The card shows open steps and the total if closed now; a grid stopped while holding a position says so, and the close of that position is added to the grid's result in history. Turning a grid off cancels only its own orders. Includes v2.30 and v2.31.

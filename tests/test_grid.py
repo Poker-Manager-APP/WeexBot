@@ -196,5 +196,39 @@ for _ in range(4):
     step(bot, feed)
 check("and the sell, the same way: a round trip", gr(bot)["rounds"] == 1 and pos(ex) is None and gr(bot)["status"] == "running")
 
+# ---- 11. what happened live: BTC climbs, a neutral grid sells short on the way up, then it is switched off and the short closed
+bot, ex, feed, alerts, sig = make([GRID], start=10000.0)
+step(bot, feed, 60500.0)
+step(bot, feed)
+for px_ in (61100.0, 62100.0):                                        # two short steps fill on the way up
+    step(bot, feed, px_)
+    step(bot, feed)
+step(bot, feed, 62600.0)
+step(bot, feed)
+p = [q for q in ex.snapshot().positions if q.symbol == BTC][0]
+c = card(bot)["grid"]
+hu = sum(h["upnl"] for h in c["held"])
+check("while it runs, the card shows the open steps and what they come to now", p.side == "short" and c["held"] and c["held"][0]["side"] == "short"
+      and hu < 0 and abs(hu - p.upnl) < 1.0, f"{c['held']} {p.upnl}")
+ex.place_order(BTC, "short", 20.0, "limit", 58000.0, reduce=True, max_contracts=1)    # an order of your own on the pair
+sid = bot.S["strategies"][0]["id"]
+r = cmd(bot, "strategy_set", id=sid, fields={"enabled": False})
+step(bot, feed)
+t = bot.st["trades"][-1]
+check("switched off: only the grid's own orders come off, yours stays; the short stays open", r["ok"] and [o["price"] for o in ex.open_orders([BTC])] == [58000.0]
+      and [q for q in ex.snapshot().positions if q.symbol == BTC], str(ex.open_orders([BTC])))
+check("the stop says what it still holds and that it is not in the result yet", any("It still holds a short" in m and "not in the result yet" in m for k, m in alerts)
+      and t["how"] == "grid" and t["grid"]["held"] and t["grid"]["held"][0]["side"] == "short", str([m for k, m in alerts][-2:])[:400])
+first = t["usdt"]
+step(bot, feed, 63000.0)
+cmd(bot, "close", symbol=BTC, side="short")
+step(bot, feed)
+t2 = next(x for x in bot.st["trades"] if x["id"] == t["id"])
+check("closing the short adds its loss to the grid's entry, not a separate Manual trade", t2["usdt"] < first and t2["grid"]["left"] < 0 and not t2["grid"]["held"]
+      and not [x for x in bot.st["trades"] if x.get("rule") == "Manual"], f"{first} -> {t2['usdt']} {t2['grid']}")
+check("the log gives the new grid result", any("the grid left open was closed" in m and "Grid result now" in m for k, m in alerts))
+ls = bot.st["strat"][sid]["lstat"]
+check("and the strategy's stats count it", abs(ls["real"]["usdt"] - t2["usdt"]) < 1e-6 and ls["real"]["won"] == (1 if t2["usdt"] > 0 else 0), str(ls["real"]))
+
 print("\nALL PASS" if ok else "\nSOME FAILED")
 sys.exit(0 if ok else 1)

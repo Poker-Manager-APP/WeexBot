@@ -718,8 +718,10 @@ class Bot:
         for s in self.S["strategies"]:
             gr = (self.st["strat"].get(s["id"]) or {}).get("grid")
             if s["kind"] == "grid" and gr and gr.get("live") and gr.get("status") != "stopped":
+                hc = self._grid_card(gr, self.ex.last_price(s["symbol"]))
+                up = sum(h["upnl"] for h in hc["held"])
                 lines.append(f"Grid {_pair(s['symbol'])}: {gr['rounds']} round trips, {gr['profit'] - gr['fees']:+,.2f} USDT since it started"
-                             + ("" if gr["status"] == "running" else " (paused)"))
+                             + (f", open steps {up:+,.2f}" if hc["held"] else "") + ("" if gr["status"] == "running" else " (paused)"))
         n = sum(1 for t in self.st.get("sig_times", []) if t > since)
         if n or self.S.get("advisor"):
             lines.append(f"Advisor signals: {n}")
@@ -2179,14 +2181,14 @@ class Bot:
         waiting = any(c.get("gone") for c in gr["cells"])   # an order whose fate is not known yet explains a gap for now
         gr["mism"] = (gr["mism"] + (not waiting)) if off > 0.5 else 0
         if gr["mism"] >= 3:
-            self.ex.cancel_all_orders([sym], keep_stops=True)
-            self._grid_stop(s, ss, gr, now, "out of step", closed=[], restart=False)
+            self._grid_cancel(sym, gr)
+            self._grid_stop(s, ss, gr, now, "out of step", closed=[], restart=False, held=list(mine.values()))
             self.log("error", f"{s['name']}: the {_pair(sym)} position no longer matches the steps the grid holds (closed or changed outside the grid). "
                               f"The grid's orders are cancelled and the grid is stopped; the position stays open. Edit the strategy to start a new grid.", alert=True)
             return True
         if out and s["grid_exit"] != "keep":                  # ---- outside the range
             if s["grid_exit"] == "close":
-                self.ex.cancel_all_orders([sym], keep_stops=True)
+                self._grid_cancel(sym, gr)
                 held = [p for p in mine.values()]
                 for p in held:
                     self.ex.reduce_position(p, p.contracts)
@@ -2194,9 +2196,7 @@ class Bot:
                 self._grid_stop(s, ss, gr, now, "left its range", closed=held, restart=bool(s["grid_auto"]))
                 return True
             if gr["status"] != "paused-range":
-                self.ex.cancel_all_orders([sym], keep_stops=True)
-                for c in gr["cells"]:
-                    c["oid"] = None
+                self._grid_cancel(sym, gr)
                 gr["status"] = "paused-range"
                 self.log("strategy", f"{s['name']}: {_pair(sym)} left the grid's range ({lv[0]:,.6g} to {lv[-1]:,.6g}) at {px:,.6g}. Orders cancelled, "
                                      f"the position stays; the grid starts again when the price is back in the range.", alert=True)
@@ -2240,10 +2240,12 @@ class Bot:
             self.log("error", f"{s['name']}: {self.exn} did not take {len(errs)} grid order(s) on {_pair(sym)}: {errs[0]}. They are tried again at the next check.", alert=True)
         return sent
 
-    def _grid_stop(self, s, ss, gr, now, why, closed, restart):
+    def _grid_stop(self, s, ss, gr, now, why, closed, restart, held=None):
         """A grid ends: what it earned on finished steps, less fees, plus what closing its position made (closed = the positions
-        closed just now, before closing). Filed in the history as one entry."""
+        closed just now, before closing). Filed in the history as one entry. `held` = positions it leaves open: they are
+        followed like a manual position, and when they close, that result is added to this same entry."""
         maker = self.cfg["fees"]["maker"]
+        held = [p for p in (held or []) if gr["live"]]
         pnl = gr["profit"] - gr["fees"]
         for p in closed:
             pnl += p.upnl - p.notional * self.cost_side
@@ -2260,8 +2262,17 @@ class Bot:
             "id": f"{int(now * 1000)}{s['id']}", "t0": gr["t0"], "t1": now, "symbol": s["symbol"], "rule": s["name"], "dir": 0, "live": gr["live"],
             "how": "grid", "usdt": pnl, "result": pnl / gr["budget"] if gr["budget"] else 0.0, "budget": gr["budget"], "L": gr["L"],
             "entries": gr["rounds"], "fills": [], "first": gr.get("p0"), "avg": None, "out": None, "fees": gr["fees"] + sum(p.notional * self.cost_side for p in closed),
-            "grid": {"rounds": gr["rounds"], "lo": gr["levels"][0], "hi": gr["levels"][-1], "why": why}})
+            "grid": {"rounds": gr["rounds"], "lo": gr["levels"][0], "hi": gr["levels"][-1], "why": why, "steps": gr["profit"] - gr["fees"],
+                     "closed": sum(p.upnl - p.notional * self.cost_side for p in closed),
+                     "held": [{"side": p.side, "usdt": p.notional, "upnl": p.upnl} for p in held] or None}})
+        tid = self.st["trades"][-1]["id"]
         del self.st["trades"][:-500]
+        hand = self.st.setdefault("hand", {})
+        for p in held:                                        # what it leaves open: followed until it closes, then added to this entry
+            hand[f"{p.symbol}|{p.side}"] = {"t0": gr["t0"], "symbol": p.symbol, "side": p.side, "first": p.entry, "fills": [], "banked": 0.0, "n": 1,
+                                            "known": False, "tp": None, "sl": None, "qty": p.contracts * p.contract_size, "avg": p.entry,
+                                            "L": p.leverage or gr["L"], "margin": p.margin, "seen": now, "grid_trade": tid, "rule": s["name"],
+                                            "sid": s["id"], "fee_in_rate": maker}
         ls = ss.setdefault("lstat", {"n": 0, "won": 0, "sum": 0.0, "sale": 0, "time": 0, "liq": 0, "other": 0, "recent": []})
         self._ls_split(ls)
         b = ls["real" if gr["live"] else "book"]
@@ -2271,8 +2282,10 @@ class Bot:
             self._exit_mark(s["symbol"], 0, now)
         then = (f" A new grid starts on a new range in {float(s['cooldown_minutes']):g} min." if restart else
                 " Edit the strategy to start a new grid." if why in ("left its range", "out of step") else "")
+        hold = "".join(f" It still holds a {p.side} of {p.notional:,.0f} USDT ({p.upnl:+,.2f} USDT at the price now, not in the result yet): "
+                       f"it stays open as your position, and when it is closed its result is added to this grid's." for p in held)
         self.log("strategy", f"{s['name']}: grid on {_pair(s['symbol'])} stopped ({why}) after {gr['rounds']} round trip(s) and {(now - gr['t0']) / 3600:.1f} h. "
-                             f"Result {pnl:+,.2f} USDT after fees{'' if gr['live'] else ' (signals only, no orders)'}.{then}", alert=gr["live"])
+                             f"Result {pnl:+,.2f} USDT after fees{'' if gr['live'] else ' (signals only, no orders)'}.{hold}{then}", alert=gr["live"])
 
     @staticmethod
     def _grid_card(gr, px):
@@ -2285,7 +2298,14 @@ class Bot:
         sells = [lv[c["i"] + 1] for c in cells if (c["side"] == "long") == c["full"]]
         nb = max([x for x in buys if px is None or x <= px * 1.000001] or [None], key=lambda x: -1e18 if x is None else x)
         ns = min([x for x in sells if px is None or x >= px * 0.999999] or [None], key=lambda x: 1e18 if x is None else x)
-        return {"live": gr["live"], "status": gr["status"], "lo": lv[0], "hi": lv[-1], "n": len(lv) - 1, "cells": len(cells), "full": len(full),
+        held = {}
+        for c in full:                                        # the open steps: their size and what they come to at the price now
+            q, op = c["c"] * gr["cs"], c.get("op") or lv[c["i"]]
+            h = held.setdefault(c["side"], {"side": c["side"], "usdt": 0.0, "upnl": 0.0})
+            h["usdt"] += q * op
+            if px:
+                h["upnl"] += q * ((px - op) if c["side"] == "long" else (op - px))
+        return {"held": list(held.values()), "live": gr["live"], "status": gr["status"], "lo": lv[0], "hi": lv[-1], "n": len(lv) - 1, "cells": len(cells), "full": len(full),
                 "per": gr["per"], "L": gr["L"], "budget": gr["budget"], "step": gr["step"], "net": gr["net"], "rounds": gr["rounds"],
                 "profit": gr["profit"], "fees": gr["fees"], "t0": gr["t0"], "mode": gr.get("mode"), "next_buy": nb, "next_sell": ns,
                 "restart_at": gr.get("restart_at"), "result": gr.get("result")}
@@ -2297,11 +2317,23 @@ class Bot:
         if not gr or not gr.get("live") or gr.get("status") == "stopped" or self.dry:
             ss.pop("grid", None)
             return ""
-        self.ex.cancel_all_orders([s["symbol"]], keep_stops=True)
-        held = [p for p in self.ex.snapshot().positions if p.symbol == s["symbol"]]
-        self._grid_stop(s, ss, gr, self.clock(), "changed or switched off", closed=[], restart=False)
+        self._grid_cancel(s["symbol"], gr)
+        held = [p for p in self.ex.snapshot().positions if p.symbol == s["symbol"] and p.side in gr.get("sides", ())]
+        self._grid_stop(s, ss, gr, self.clock(), "changed or switched off", closed=[], restart=False, held=held)
         ss.pop("grid", None)
-        return "; its grid orders were cancelled" + ("; the position it holds stays open until you close it" if held else "")
+        return "; its grid orders were cancelled" + ("; the position it holds stays open until you close it, and closing it is added to the grid's result" if held else "")
+
+    def _grid_cancel(self, sym, gr):
+        """The grid's own resting orders off the exchange, by id; orders you placed yourself on the pair stay."""
+        for c in gr["cells"]:
+            if c.get("oid"):
+                try:
+                    self.ex.cancel_order(sym, c["oid"])
+                except ReadOnly:
+                    raise
+                except Exception:
+                    pass                                      # filled or gone meanwhile
+                c["oid"] = None
 
     # ------------------------------------------------------------ signals board: which standard signals are on, per market
     def _board(self, now):
@@ -3177,11 +3209,33 @@ class Bot:
                 how, out = "closed outside the bot", px
         fills = rec.get("fills") or []
         known = bool(rec.get("known")) and bool(fills)
-        fee_in = (sum(f["usdt"] for f in fills) if known else qty * avg) * self.cfg["fees"]["taker"]   # entry prices are the real fills: fee only, no slippage on top
+        fee_in = (sum(f["usdt"] for f in fills) if known else qty * avg) * rec.get("fee_in_rate", self.cfg["fees"]["taker"])   # entry prices are the real fills: fee only, no slippage on top
         fee_out = 0.0 if how == "liquidated" else qty * out * self.cost_side
         margin = max(rec.get("margin") or 0.0, qty * avg / L, 1e-9)
         last = -(qty * avg / L) if how == "liquidated" else d * qty * (out - avg) - fee_out
         pnl = last + rec.get("banked", 0.0) - fee_in
+        if rec.get("grid_trade"):                                 # what a grid left open: its close belongs to that grid's result
+            t = next((t for t in self.st.get("trades", []) if t["id"] == rec["grid_trade"]), None)
+            if t is not None:
+                before = t["usdt"]
+                t["usdt"] += pnl
+                t["fees"] = (t.get("fees") or 0.0) + fee_in + fee_out + rec.get("fee_parts", 0.0)
+                t["result"] = t["usdt"] / t["budget"] if t.get("budget") else 0.0
+                t["t1"] = now
+                g = t.setdefault("grid", {})
+                g["left"] = (g.get("left") or 0.0) + pnl
+                g["left_how"] = how
+                g["held"] = [h for h in (g.get("held") or []) if h["side"] != rec["side"]] or None
+                ss = self.st["strat"].get(rec.get("sid") or "")
+                ls = self._ls_split(ss.get("lstat")) if ss else None
+                if ls:
+                    flip = (t["usdt"] > 0) - (before > 0)
+                    ls["real"]["usdt"] += pnl
+                    ls["real"]["won"] += flip
+                    ls["won"] += flip
+                self.log("strategy", f"{rec.get('rule') or 'Grid'}: the {_pair(sym)} {rec['side']} the grid left open was closed ({HOW_WORDS.get(how, how)}): "
+                                     f"{pnl:+,.2f} USDT. Grid result now {t['usdt']:+,.2f} USDT after fees.", alert=True)
+                return
         coin = sym.split("/")[0]
         self.st.setdefault("trades", []).append({
             "id": f"{int(now * 1000)}h{coin}", "t0": rec["t0"], "t1": now, "symbol": sym, "rule": "Manual", "dir": d, "live": True,
