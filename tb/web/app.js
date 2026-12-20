@@ -73,6 +73,7 @@ const PROGRAM = {
   home_network: {label: "Also allow devices on my home network", type: "bool", hint: "plain http: fine at home. Keys and mode stay locked from there"},
   port: {label: "Port", type: "num", hint: "The number in the app's address. Leave 8787 unless another program uses it."},
 };
+const LOCAL = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);   // the app opened on the bot's own computer
 let UPD = null, S = null, META = null, KEYS = null, APPSET = null, tab = "overview", loginShown = false, okFn = null, toastTimer = 0, busy = false;
 const curEx = () => KEYS && KEYS.exchanges ? KEYS.exchanges.find(e => e.current) : null;
 const EXN = () => (S && S.exchange) || (curEx() || {}).name || "the exchange";
@@ -712,6 +713,13 @@ function programCards() {
   <div class="card"><h2>Who can open the app</h2>
     <div class="sub">${a.home_network ? "This computer and devices on your home network (plain http)." : "This computer only."} Away from home it is reached through the secure tunnel. Address on this computer: http://localhost:${a.port}/</div>
     <div class="row"><button data-act="n-edit"${a.can_edit_access ? "" : " disabled"}>Change</button></div></div>
+  ${a.can_boot ? `<div class="card"><h2>When this computer restarts</h2>
+    ${kv("Start when Windows starts", a.boot_start ? '<span class="good">On</span>' : "Off")}${kv("Keep this computer awake", a.keep_awake ? '<span class="good">On</span>' : "Off")}
+    <div class="sub"><b>Start when Windows starts:</b> after a restart (a Windows update, a power cut) the bot starts by itself about a minute after Windows does, before anyone signs in. Turning it on opens a window on this computer where Windows asks for your Windows password: a program that runs before sign-in needs it, Windows keeps it, and the bot never sees it. If the bot stops with an error, Windows starts it again a minute later. With it on, there is no icon by the clock: open the app at http://localhost:${a.port}/.<br>
+      <b>Keep this computer awake:</b> Windows does not go to sleep while the bot runs (the screen can still turn off).</div>
+    <div class="row">${a.boot_start ? `<button data-act="boot-off">Turn off start with Windows</button>` : `<button class="pri" data-act="boot-on"${LOCAL ? "" : " disabled"}>Turn on start with Windows</button>`}
+      <button data-act="appset-refresh">Check again</button><button data-act="awake-${a.keep_awake ? "off" : "on"}">${a.keep_awake ? "Let it sleep" : "Keep awake"}</button></div>
+    ${!a.boot_start && !LOCAL ? `<div class="sub">Turn this on at the computer itself.</div>` : ""}</div>` : ""}
   <div class="card"><h2>Program version</h2>
     ${kv("Version", "v" + esc(a.version || "?"))}${kv("Update source", a.update_repo ? esc(a.update_repo) : "not set")}
     ${UPD ? (UPD.error ? `<div class="sub bad">${esc(UPD.error)}</div>` : UPD.newer
@@ -1143,6 +1151,11 @@ const ACTIONS = {
               ["ntfy_topic"], {ntfy_topic: cur || rnd}, PROGRAM, "Save", v => call("api/app", v));
   },
   "a-test": () => call("api/alert-test", {}),
+  "boot-on": () => call("api/app", {boot_start: true}),
+  "boot-off": () => call("api/app", {boot_start: false}),
+  "awake-on": () => call("api/app", {keep_awake: true}),
+  "awake-off": () => call("api/app", {keep_awake: false}),
+  "appset-refresh": async () => { APPSET = await (await fetch("api/app", {cache: "no-store", credentials: "same-origin"})).json(); render(); },
   "a-report": () => formSheet("Daily report", `<p>One message a day with your balance and how the day went. Empty = off.</p>`, ["daily_report"],
               {daily_report: APPSET.alerts.daily_report || ""}, PROGRAM, "Save", v => call("api/app", {daily_report: v.daily_report || ""})),
   "a-url": () => openSheet(`<h3>Address the alert buttons open</h3><p>The address you open the app at away from home, e.g. https://bot.yoursite.com. A tap on an alert opens it; Advisor alerts get Open long / Open short buttons that open the order form for that pair. You still review and confirm every order in the app.</p>

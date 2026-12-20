@@ -276,8 +276,11 @@ def make_handler(app, auth):
                 except Exception as e:
                     return self._json(502, {"error": f"the alert service could not be reached ({type(e).__name__})"})
             if path == "/api/app":
-                allowed = {"ntfy_topic", "heartbeat_url", "app_url", "daily_report", "fees", "poll_seconds", "home_network", "session_hours", "port", "update_repo"}
+                allowed = {"ntfy_topic", "heartbeat_url", "app_url", "daily_report", "fees", "poll_seconds", "home_network", "session_hours", "port", "update_repo",
+                           "keep_awake", "boot_start"}
                 ch = {k: v for k, v in body.items() if k in allowed}
+                if ch.get("boot_start") and not self._local():          # Windows asks for the account password in a window on that computer
+                    return self._json(403, {"error": "turn this on at the computer itself: Windows asks for your Windows password there"})
                 if "home_network" in ch or "port" in ch or "update_repo" in ch or "app_url" in ch:   # who can reach the app, where updates come from: private channel and password
                     if not self._private():
                         return self._json(403, {"error": NOT_HERE})

@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import threading
 import time
 import urllib.parse
@@ -23,7 +24,7 @@ import urllib.request
 from . import ai, core, dashboard, market
 from . import vault as vaultmod
 from .exchange import WeexExchange, PaperExchange, LiveFeed, EXCHANGES
-from . import backtest, update, __version__
+from . import backtest, desktop, update, __version__
 
 MODES = ("paper", "dry_run", "live")
 
@@ -145,7 +146,14 @@ class App:
         cfg = self.load_cfg()
         return {**self.exchange_info(), "alerts": dict(cfg["alerts"]), "fees": dict(cfg["fees"]), "poll_seconds": cfg["poll_seconds"],
                 "home_network": cfg["dashboard"]["host"] != "127.0.0.1", "session_hours": cfg["dashboard"]["session_hours"], "port": cfg["dashboard"]["port"],
-                "folder": self.home, "version": __version__, "update_repo": self._repo(), "can_update": update.frozen()}
+                "folder": self.home, "version": __version__, "update_repo": self._repo(), "can_update": update.frozen(),
+                "can_boot": desktop.frozen() and sys.platform == "win32", "boot_start": self._boot(), "keep_awake": bool(self._local().get("keep_awake"))}
+
+    def _boot(self):
+        try:
+            return bool(desktop.boot_task())
+        except Exception:
+            return False
 
     version = __version__
 
@@ -217,6 +225,22 @@ class App:
             d["poll_seconds"] = n
             done.append(f"checks every {n} s")
             restart_bot = True
+        if "keep_awake" in ch:
+            d["keep_awake"] = bool(ch["keep_awake"])
+            if getattr(self, "awake", None):
+                self.awake.on = d["keep_awake"]
+            done.append("this computer " + ("stays awake while the bot runs" if d["keep_awake"] else "may sleep again as Windows decides"))
+        if "boot_start" in ch:
+            if not (desktop.frozen() and sys.platform == "win32"):
+                raise ValueError("starting with Windows works for the packaged program (WeexBot.exe) on Windows")
+            if ch["boot_start"]:
+                desktop.boot_task(True)
+                if desktop.autostart():
+                    desktop.autostart(False)                        # the sign-in start would only open a second window: the boot task covers it
+                done.append("a window opened on this computer: type your Windows password there, then press Check again here")
+            else:
+                desktop.boot_task(False)
+                done.append("the bot no longer starts with Windows")
         if "update_repo" in ch:
             r = str(ch["update_repo"]).strip().strip("/")
             r = re.sub(r"^https?://github\.com/", "", r)

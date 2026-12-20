@@ -24,7 +24,7 @@ jobs:
       - name: Run the checks on Windows
         shell: pwsh
         run: |
-          foreach ($t in "test_strategy","test_bot","test_control","test_dashboard","test_app","test_market","test_weex_calls","test_weex_bot","test_coins","test_signal_ladder","test_hand_orders","test_manual_plan","test_bot_off","test_reverse","test_tp_auto","test_refused","test_dca_one","test_advisor","test_update","test_grid","test_range_tools","test_extras","test_own_orders","test_split") {
+          foreach ($t in "test_strategy","test_bot","test_control","test_dashboard","test_app","test_market","test_weex_calls","test_weex_bot","test_coins","test_signal_ladder","test_hand_orders","test_manual_plan","test_bot_off","test_reverse","test_tp_auto","test_refused","test_dca_one","test_advisor","test_update","test_grid","test_range_tools","test_extras","test_own_orders","test_split","test_boot") {
             python "tests/$t.py"
             if ($LASTEXITCODE -ne 0) { throw "$t failed" }
           }
@@ -40,6 +40,23 @@ jobs:
           Stop-Process -Name WeexBot -Force -ErrorAction SilentlyContinue
           Start-Sleep -Seconds 3
           Get-Content "$env:RUNNER_TEMP\tb\bot.log" -ErrorAction SilentlyContinue
+      - name: Windows takes the start-with-Windows task, and the bot runs from it with no one signed in
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path dist\WeexBot.exe).Path
+          python -c "import sys; from tb import desktop; x = desktop.task_xml(sys.argv[1], 'SYSTEM').replace('<LogonType>Password</LogonType>', '<LogonType>ServiceAccount</LogonType>'); open(sys.argv[2], 'w', encoding='utf-16').write(x)" $exe "$env:RUNNER_TEMP\task.xml"
+          schtasks /Create /TN WeexBotTest /XML "$env:RUNNER_TEMP\task.xml" /RU SYSTEM /F
+          if ($LASTEXITCODE -ne 0) { throw "Windows refused the task" }
+          $q = schtasks /Query /TN WeexBotTest /XML | Out-String
+          if ($q -notmatch "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>" -or $q -notmatch "BootTrigger" -or $q -notmatch "--quiet --no-tray") { throw "the task is not as written: $q" }
+          schtasks /Run /TN WeexBotTest
+          Start-Sleep -Seconds 30
+          $r = Invoke-WebRequest http://127.0.0.1:8787/ -UseBasicParsing
+          if ($r.StatusCode -ne 200 -or $r.Content -notmatch "app.js") { throw "the bot started by the task did not serve its page" }
+          schtasks /End /TN WeexBotTest
+          Stop-Process -Name WeexBot -Force -ErrorAction SilentlyContinue
+          schtasks /Delete /TN WeexBotTest /F
+          Start-Sleep -Seconds 3
       - uses: actions/upload-artifact@v4
         with:
           name: WeexBot

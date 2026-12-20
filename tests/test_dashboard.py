@@ -298,6 +298,13 @@ check("setting the alert address by hand needs the password", req("/api/app", {"
       and not any("app_url" in ch for ch in app.changes))
 c, body, _ = req("/api/app", {"daily_report": "08:00"}, cookie)
 check("the daily report time needs no password", c == 200 and app.changes[-1] == {"daily_report": "08:00"})
+c, body, _ = req("/api/app", {"boot_start": True}, cookie, headers=TUNNEL)
+check("start with Windows cannot be turned on from away: Windows asks for the password at the computer", c == 403 and "computer itself" in J(body)["error"]
+      and app.changes[-1] == {"daily_report": "08:00"})
+c, body, _ = req("/api/app", {"boot_start": True}, cookie)
+check("at the computer it can", c == 200 and app.changes[-1] == {"boot_start": True})
+c, body, _ = req("/api/app", {"keep_awake": True}, cookie, headers=TUNNEL)
+check("keep awake can be switched from anywhere", c == 200 and app.changes[-1] == {"keep_awake": True})
 app.changes.clear()
 
 c, body, _ = req("/api/update", {"password": PW}, cookie, headers=TUNNEL)

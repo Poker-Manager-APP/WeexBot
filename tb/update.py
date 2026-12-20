@@ -141,11 +141,16 @@ def _launch(argv):
     subprocess.Popen(argv, env=env, creationflags=flags, close_fds=True, cwd=os.path.dirname(argv[0]) or None)
 
 
+UPDATED = 3     # exit code of the old copy after an update. Not 0 on purpose: when the bot was started by the "start when Windows
+                # starts" task, Windows treats it as a stop that needs a restart and starts the program again a minute later.
+                # If the new copy is already running, that start sees the port taken and closes; if not, it is the new copy.
+
+
 def close_soon(app, seconds=3.0):
     """Closes the whole program a moment after the answer has gone back to the phone, whatever else is still running."""
     def bye():
         time.sleep(seconds)
-        threading.Timer(6.0, lambda: os._exit(0)).start()       # if saving hangs, close anyway
+        threading.Timer(6.0, lambda: os._exit(UPDATED)).start()  # if saving hangs, close anyway
         app.quit.set()
         try:
             if app.bot:
@@ -153,7 +158,7 @@ def close_soon(app, seconds=3.0):
         except Exception:
             pass
         time.sleep(0.5)
-        os._exit(0)
+        os._exit(UPDATED)
     threading.Thread(target=bye, daemon=True).start()
 
 

@@ -69,8 +69,9 @@ def main():
             port = app.load_cfg()["dashboard"]["port"]
         except Exception:
             pass
-        print("The bot is already running. Opening the app.")
-        webbrowser.open(f"http://localhost:{port}/")
+        print("The bot is already running." + ("" if a.quiet else " Opening the app."))
+        if not a.quiet:                                # started by Windows (sign-in or the start-with-Windows task): no window
+            webbrowser.open(f"http://localhost:{port}/")
         return
     url = f"http://localhost:{d['port']}/"
     print(f"control app: {url}   settings folder: {home}")
@@ -80,6 +81,10 @@ def main():
         print("Note: on this system the key file is protected by file permissions only (Windows encrypts it).")
     if d["host"] != "127.0.0.1":
         print("! The app is reachable from other devices over plain http. Keys and the mode can only be changed on this computer or over https.")
+    try:
+        app.awake = desktop.Awake(app._local().get("keep_awake"))    # keeps Windows from sleeping while the bot runs, when switched on
+    except Exception:
+        app.awake = None
     worker = threading.Thread(target=app.run, daemon=True)
     worker.start()
     update.tidy()
