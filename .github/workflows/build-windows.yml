@@ -44,7 +44,7 @@ jobs:
         shell: pwsh
         run: |
           $exe = (Resolve-Path dist\WeexBot.exe).Path
-          python -c "import sys; from tb import desktop; x = desktop.task_xml(sys.argv[1], 'SYSTEM').replace('<LogonType>Password</LogonType>', '<LogonType>ServiceAccount</LogonType>'); open(sys.argv[2], 'w', encoding='utf-16').write(x)" $exe "$env:RUNNER_TEMP\task.xml"
+          python -c "import sys; from tb import desktop; x = desktop.task_xml(sys.argv[1], 'SYSTEM').replace('<UserId>SYSTEM</UserId><LogonType>Password</LogonType>', '<UserId>S-1-5-18</UserId>'); open(sys.argv[2], 'w', encoding='utf-16').write(x)" $exe "$env:RUNNER_TEMP\task.xml"
           schtasks /Create /TN WeexBotTest /XML "$env:RUNNER_TEMP\task.xml" /RU SYSTEM /F
           if ($LASTEXITCODE -ne 0) { throw "Windows refused the task" }
           $q = schtasks /Query /TN WeexBotTest /XML | Out-String
