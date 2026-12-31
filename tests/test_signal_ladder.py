@@ -36,7 +36,7 @@ class Feed:
 def make(mode="paper", trade=True, votes=(5, 0), unit=0.0015, **over):
     rule = {"name": "Signal ladder BTC", "kind": "signal_ladder", "trade": trade, "refresh_seconds": 0,
             **core.KIND_INFO["signal_ladder"]["presets"][0]["fields"], "risk_pct": 0.2,
-            "dca_one": False, **over}                   # these checks count every DCA order resting; one at a time (the default) is in test_dca_one.py
+            "dca_one": False, "dca_candle": False, **over}                   # these checks count every DCA order resting; one at a time (the default) is in test_dca_one.py
     cfg = core.validate(core.merge(core.DEFAULTS, {"mode": mode, "account": {"base_stake_usdt": 1000.0}, "fees": {"taker": 0.00055, "maker": 0.00018},
                                                    "guard": {"goal_multiple": 50.0}, "strategies": [rule]}))
     feed = Feed()

@@ -40,6 +40,7 @@ STRATEGY = {"id": "", "name": "BTC trend", "enabled": True, "trade": True, "symb
             "fast_agree": 5, "vol_target": 4.0, "vol_step": 4.0, "same_dir_wait": 60,
             "flip_on": False, "flip_min_usdt": 10.0,
             "dca_one": True,                                    # only the next DCA order rests on the exchange; the one after it goes out when that fills
+            "dca_candle": True,                                 # one buy per 15-minute candle: after a buy, the next DCA order waits for the next candle
             "tp_auto": False, "vol_target_min": 1.0,
             "fixed_pct": False, "tp_pct": 0.0075, "dca_pct": 0.01,  # on: TP and DCA step as a fixed % of price instead of units
             "range_filter": 0.0,                                # no long in the top this-share of the 24 h range, no short in the bottom
@@ -131,7 +132,7 @@ KIND_INFO = {
                "leverage_note": "Balanced ladder by leverage (liquidated in 2014-22 · average 2014-22 / 2023-24 / 2025-26): 3x 0% · +0.7 / +1.7 / +2.1%.  "
                                 "5x 2% · +0.2 / +2.1 / +3.4%.  10x 7% · 0.0 / +3.3 / +6.9%.  20x 16% · -0.9 / +9.5 / +0.9%."},
     "signal_ladder": {"label": "Signal ladder (DCA, long or short)",
-                      "fields": ["fast_agree", "fixed_pct", "tp_pct", "dca_pct", "vol_target", "tp_auto", "vol_target_min", "vol_step", "ladder_adds", "ladder_mult", "dca_one", "ladder_hours", "same_dir_wait", "flip_on", "flip_min_usdt",
+                      "fields": ["fast_agree", "fixed_pct", "tp_pct", "dca_pct", "vol_target", "tp_auto", "vol_target_min", "vol_step", "ladder_adds", "ladder_mult", "dca_one", "dca_candle", "ladder_hours", "same_dir_wait", "flip_on", "flip_min_usdt",
                                  "range_filter", "max_loss_pct"],
                       "common": ["name", "symbol", "risk_pct", "exchange_leverage", "long_only", "min_buy_pct", "flow_window"],
                       "about": "Watches seven fast signals (EMA trend on 5m, 15m and 1h; MACD, breakout, RSI and BOLL on 15m). "
@@ -169,7 +170,7 @@ KIND_INFO = {
                                 "ladder_hours": ["Max holding time", "Hours. A trade still open after this is closed at market price. 720 = 30 days"],
                                 "long_only": ["Long only", "on = it only opens longs. Off = it also opens shorts when the signals point down"]}},
     "range_reversal": {"label": "Range reversal (buy low, sell high in a range)",
-                       "fields": ["rr_zone", "rr_rsi", "fixed_pct", "tp_pct", "dca_pct", "vol_target", "tp_auto", "vol_target_min", "vol_step", "ladder_adds", "ladder_mult", "dca_one", "ladder_hours",
+                       "fields": ["rr_zone", "rr_rsi", "fixed_pct", "tp_pct", "dca_pct", "vol_target", "tp_auto", "vol_target_min", "vol_step", "ladder_adds", "ladder_mult", "dca_one", "dca_candle", "ladder_hours",
                                   "same_dir_wait", "flip_on", "flip_min_usdt", "max_loss_pct"],
                        "common": ["name", "symbol", "risk_pct", "exchange_leverage", "long_only", "min_buy_pct", "flow_window"],
                        "about": "For a market moving sideways. Opens a long when three things agree: the price is near the bottom of its last 24 hours, "
@@ -260,6 +261,9 @@ FIELD_INFO = {                                       # label, type, and one plai
     "same_dir_wait": ("Cooldown for the same side", "int", "Minutes to wait after a position closes before opening the same side (long or short) again. The other side can open right away. 0 = no wait"),
     "dca_one": ("One DCA order at a time", "bool", "on = only the next DCA order waits on the exchange, so the others do not hold your available balance. "
                                                    "The bot places the one after it when that one fills. Off = all DCA orders wait on the exchange from the start"),
+    "dca_candle": ("One buy per 15-minute candle", "bool", "on = the bot never buys twice in the same 15-minute candle. After the first entry or a DCA fill, "
+                                                         "the next DCA order goes out only when the next 15-minute candle starts (on the :00, :15, :30, :45). "
+                                                         "If the price has already gone past that DCA price by then, it buys at the price then. Off = DCA orders can fill back to back"),
     "range_filter": ("Range filter", "pct", "0 = off. 20 = no long while the price is in the top 20% of its last 24 hours, and no short while it is in the bottom 20%. "
                                             "The 24-hour range runs from the lowest to the highest 15-minute close"),
     "max_loss_pct": ("Max loss per trade", "pct", "0 = off. 50 = close the trade at market price once its loss after fees reaches 50% of its margin budget. "
@@ -319,7 +323,7 @@ FIELD_INFO = {                                       # label, type, and one plai
 CANDLE_KINDS = strat.SIGNALS + ("confluence",)
 SLAD = ("signal_ladder", "range_reversal")            # run by the signal ladder engine: one trade at a time, TP and DCA orders
 LADDERS = ("ladder",) + SLAD + ("grid",)              # sized as money for a whole trade (or grid) x leverage, not as x the account
-NO_RESET = {"name", "enabled", "trade", "leverage", "exchange_leverage", "outage_stop_pct", "refresh_seconds", "cooldown_minutes", "same_dir_wait", "flip_on", "flip_min_usdt", "tp_auto", "vol_target_min", "dca_one", "range_filter", "max_loss_pct",
+NO_RESET = {"name", "enabled", "trade", "leverage", "exchange_leverage", "outage_stop_pct", "refresh_seconds", "cooldown_minutes", "same_dir_wait", "flip_on", "flip_min_usdt", "tp_auto", "vol_target_min", "dca_one", "dca_candle", "range_filter", "max_loss_pct",
             "fixed_pct", "tp_pct", "dca_pct"}         # a trade already open keeps its TP and DCA orders; the next one uses the new numbers
 DEFAULTS = {
     "mode": "paper",                     # paper | dry_run | live
@@ -1710,7 +1714,7 @@ class Bot:
                 except ValueError as e:                           # the exchange's own size rules said no: nothing was sent
                     return self._sl_block(s, ss, f"The opening order was rejected: {e}.")
                 st["pending"][sym], sent, ss["block"] = now + 20, True, None
-            lad = {"t0": now, "dir": d, "rungs": 1, "last": px, "qty": sizes[0] / px, "spent": sizes[0], "cost": sizes[0] * (1 + self.cost_side),
+            lad = {"t0": now, "buy_slot": int(now // 900), "dir": d, "rungs": 1, "last": px, "qty": sizes[0] / px, "spent": sizes[0], "cost": sizes[0] * (1 + self.cost_side),
                    "budget": budget, "L": L, "sizes": sizes, "levels": levels, "tpf": tpf, "stepf": stepf, "unit": fs["unit"], "tpu": units,
                    "fixed": bool(s.get("fixed_pct")),
                    "votes": en["votes"], "p0": px, "signals": en["rows"], "live": not watch,
@@ -1791,11 +1795,21 @@ class Bot:
             p = mine[0]
             lad["seen"] = now
             want = p.entry * (1 + d * lad["tpf"])
-            one = bool(s.get("dca_one", True))                    # only the next DCA order rests on the exchange
+            gate = bool(s.get("dca_candle", True))                # one buy per 15-minute candle
+            one = bool(s.get("dca_one", True)) or gate            # only the next DCA order rests on the exchange
+            slot = int(now // 900)                                # the 15-minute candle now
+            if lad.get("dca_wait") and now >= lad["dca_wait"]:   # a new candle: the DCA order that waited for it goes out now
+                lad.pop("dca_wait")
+                lad["order"] = None
             mark = [round(p.contracts, 8), round(want, 8), int(one)]
             if lad.get("order") != mark:
                 value = p.contracts * p.contract_size * p.entry
                 filled = self._sl_filled(lad, value)              # how many of the planned entries the position holds
+                if filled > lad.get("rungs", 1):
+                    lad["buy_slot"] = slot                        # a DCA filled since the last look: that was this candle's buy
+                waiting = gate and lad.get("buy_slot") == slot    # bought in this candle already: the next DCA order waits for the next one
+                if waiting and filled <= adds:
+                    lad["dca_wait"] = (slot + 1) * 900 + 1
                 self._sl_cancel(sym, lad, d)                      # its own TP and DCA orders only: your own orders on the pair stay
                 tp_err = self._sl_tp(p, want, lad)                # None, or what the exchange answered when it would not take the TP order
                 refused, missing, dca_err, held = [], [], None, False
@@ -1806,7 +1820,12 @@ class Bot:
                     if one and held and tag != "limit":
                         continue                                  # waits its turn: it goes out once the one before it has filled.
                                                                   # (A limit order you placed yourself on this pair is yours: always on the exchange.)
+                    if waiting and tag != "limit":
+                        held = True
+                        continue                                  # one buy per 15-minute candle: it goes out when the next candle starts
                     size = lad["sizes"][k] if k > filled else min(lad["sizes"][k], sum(lad["sizes"][:k + 1]) - value)    # a part-filled one: only the rest
+                    if gate and tag != "limit" and d * (px - lad["levels"][k - 1]) < 0:
+                        lad["levels"][k - 1] = px                 # past its price already (after a candle's wait): it buys at the price now
                     if size >= MIN_ORDER_USDT:
                         try:
                             self._own(lad, self.ex.place_limit(sym, side, size, lad["levels"][k - 1]))
@@ -1849,6 +1868,9 @@ class Bot:
                 for k in lad.get("dca_missing") or []:
                     if not filled <= k <= adds:
                         continue
+                    if s.get("dca_candle", True) and lad.get("buy_slot") == int(now // 900):
+                        missing.append(k)
+                        continue                                  # one buy per 15-minute candle: tried again after it
                     size = lad["sizes"][k] if k > filled else min(lad["sizes"][k], sum(lad["sizes"][:k + 1]) - value)
                     if size >= MIN_ORDER_USDT:
                         try:
@@ -2744,7 +2766,7 @@ class Bot:
             spent, q, used = spent + size, q + size / level, used + size
         avg = spent / q
         return {"from": name, "unit": unit, "tpf": tpf, "stepf": stepf, "tp": tp, "dca": dca, "L": L, "want": want, "why": why, "anchor": "mark" if behind else "entry",
-                "one": bool(src.get("dca_one", True)),
+                "one": bool(src.get("dca_one", True)), "candle": bool(src.get("dca_candle", True)),
                 "value": value, "total": spent, "margin": used / L, "avg": avg, "liq": avg * (1 - d * (1 / L - MMR)) if L > 1 else None,
                 "key": [sym, p.side, round(p.contracts, 8), round(p.entry, 10)]}
 
@@ -2826,7 +2848,7 @@ class Bot:
         sid = "m" + secrets.token_hex(3)
         st.setdefault("mlad", {})[sym] = {**copy.deepcopy(STRATEGY), "id": sid, "name": "Manual + DCA", "symbol": sym, "kind": "signal_ladder", "enabled": True,
                                           "trade": True, "long_only": False, "ladder_adds": len(plan["dca"]), "ladder_hours": 10 ** 7, "refresh_seconds": 0,
-                                          "dca_one": bool(plan.get("one", True)), "plan_from": plan["from"]}
+                                          "dca_one": bool(plan.get("one", True)), "dca_candle": bool(plan.get("candle", True)), "plan_from": plan["from"]}
         st["strat"][sid] = {"candle": None, "target": d, "checked": 0.0, "ready": True, "lad": lad}
         self._plan_cache.pop((sym, side), None)
         self._orders_stale = True

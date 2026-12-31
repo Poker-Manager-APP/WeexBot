@@ -1,1 +1,1 @@
-v2.33: Settings > When this computer restarts. Start when Windows starts: the bot starts by itself after a restart, before anyone signs in, and again a minute after a crash (turn it on at the computer: Windows asks for your Windows password in its own window). Keep this computer awake: no sleep while the bot runs.
+v2.34: One buy per 15-minute candle, on by default: after the first entry or a DCA fill, the next DCA order waits for the next 15-minute candle (and buys at the price then if the price is already past it). Switch it off per strategy under Edit.

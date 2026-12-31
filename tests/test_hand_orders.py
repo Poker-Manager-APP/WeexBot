@@ -54,7 +54,7 @@ def make(rules=(), mode="paper", votes=(0, 0), unit=0.0015, start=1000.0, guard=
 
 LADDER = {"name": "Signal ladder BTC", "kind": "signal_ladder", "trade": True, "refresh_seconds": 0, "symbol": BTC,
           **core.KIND_INFO["signal_ladder"]["presets"][0]["fields"], "risk_pct": 0.1,
-          "dca_one": False}                             # these checks count every DCA order resting; one at a time (the default) is in test_dca_one.py
+          "dca_one": False, "dca_candle": False}        # these checks count every DCA order resting; one at a time and one buy per candle (the defaults) are in test_dca_one.py and test_dca_candle.py
 TREND = {"name": "ETH trend", "kind": "ema_trend", "trade": True, "symbol": ETH, "timeframe": "1d", "leverage": 1.0, "exchange_leverage": 3}
 
 

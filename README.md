@@ -1,4 +1,4 @@
-# Trading bot v2.33 (WEEX)
+# Trading bot v2.34 (WEEX)
 
 A trading bot that runs on your own computer and a control app you open on your phone or desktop.
 
@@ -11,6 +11,7 @@ A trading bot that runs on your own computer and a control app you open on your 
 - **Top 10 coins by volume** with an On/Off button each, and fast (5-minute) settings on every signal strategy. See section 4.
 - **Signal ladder** (new in v2.6): enters long or short when the fast signals agree, with the TP and the next DCA order resting on the exchange as limit orders, sized by each coin's volatility. See section 4.
 - **Review page** (new in v2.6): one read-only address with everything the bot has done, for a second pair of eyes. See section 8b.
+- **New in v2.34**: **One buy per 15-minute candle** (signal ladder, range reversal, Manual + DCA), on by default. After the first entry or a DCA fill, the next DCA order goes out only when the next 15-minute candle starts (:00, :15, :30, :45). If the price has already gone past that DCA price by then, it buys at the price then. The card shows when the next DCA order goes out. Off = DCA orders can fill back to back, as before.
 - **New in v2.33**: Settings > **When this computer restarts**. *Start when Windows starts*: after a restart (Windows update, power cut) the bot starts by itself about a minute after Windows, before anyone signs in, and Windows starts it again a minute after a crash. Turning it on (at the computer itself) opens a window where Windows asks for your Windows password: a program that runs before sign-in needs it, Windows keeps it, the bot never sees it. It replaces "Start with Windows" from the icon (there is no icon by the clock before sign-in; open http://localhost:8787/). *Keep this computer awake*: Windows does not sleep while the bot runs.
 - **New in v2.32**: grid results tell the whole story. While a grid runs, its card shows the open steps (e.g. short 5,544 USDT, -48 USDT at the price now) and the total if closed now. When a grid is switched off, edited or deleted while it holds a position, the stop message says what it still holds; that position stays open as yours, and when it is closed (in the app or on WEEX) its result is added to the grid's entry in Position history and its stats, not left out. Turning a grid off cancels only the grid's own orders.
 - **New in v2.31**: on **1000PEPE**, an order over WEEX's max order size (10,000,000) goes out in equal parts under it: the TP, closes at market (TP reached, max holding time, max loss, Close), DCA orders, and your own orders from the app. A 17,740,600 TP is sent as 2 x 8,870,300. The bot keeps every part as its own. If WEEX refuses a later part of a limit order, the parts already placed are cancelled and the alert says so. Other pairs are not split.
@@ -684,6 +685,7 @@ python tests/test_extras.py       daily report, alert buttons, the app's address
 python tests/test_own_orders.py   the bot cancels only its own orders; a position missing from one answer
 python tests/test_split.py        1000PEPE orders over WEEX's max order size go out in parts
 python tests/test_boot.py         the start-with-Windows task and keep awake
+python tests/test_dca_candle.py   one buy per 15-minute candle
 python tests/test_market.py       the market picture, against Coinalyze's documented answers
 ```
 

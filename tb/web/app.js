@@ -574,6 +574,7 @@ function strategyCards(s) {
              + `<br>TP <b>${px(l.tp)}</b>${tpNote}` + (l.rungs < all ? ` · next DCA order ${px(l.levels[l.rungs - 1])}` : " · no DCA orders left") + (l.L > 1 ? ` · Liq. price ${px(l.liq)}` : "");
         if (!!l.fixed !== !!x.fixed_pct || (x.fixed_pct && (Math.abs(l.tpf - x.tp_pct) > 1e-9 || Math.abs(l.stepf - x.dca_pct) > 1e-9)))
           info += `<br>This trade keeps the TP and DCA step it opened with (${lo(l.tpf)} / ${lo(l.stepf)}). The next trade uses ${x.fixed_pct ? `TP ${lo(x.tp_pct)} / DCA step ${lo(x.dca_pct)}` : "units"}.`;
+        if (l.live && l.dca_wait && x.dca_candle !== false) info += `<br>One buy per 15-minute candle: the next DCA order goes out at ${tm(l.dca_wait)}.`;
         if (l.live && x.dca_one !== false && all - l.rungs > 1) info += `<br>One DCA order at a time: the next one is on ${esc(EXN())}, the other ${all - l.rungs - 1} ${all - l.rungs - 1 > 1 ? "are" : "is"} placed as each one fills.`;
         if (l.tp_missing) info += `<br><span class="bad"><b>The TP order is not on ${esc(EXN())}.</b> It was refused: ${esc(l.tp_missing.why || "")}. The bot closes this trade at market price when the price reaches ${px(l.tp)}, while it is running, and tries the order again every 2 minutes.</span>`;
         if ((l.dca_missing || []).length) info += `<br><span class="bad"><b>DCA order ${l.dca_missing.join(", ")} is not on ${esc(EXN())}.</b> The bot tries again every 2 minutes.</span>`;
