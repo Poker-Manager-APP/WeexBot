@@ -36,7 +36,7 @@ jobs:
           test "$(stat -c %U:%a /var/lib/weexbot)" = weexbot:700
           test "$(sudo stat -c %U:%a /var/lib/weexbot/vault.bin)" = weexbot:600
           test "$(ps -o user= -p "$(systemctl show -p MainPID --value weexbot)")" = weexbot
-          ss -ltn | grep 8787 | grep -q 127.0.0.1 && ! ss -ltn | grep 8787 | grep -q '0.0.0.0'
+          test "$(ss -ltnH 'sport = :8787' | awk '{print $4}')" = 127.0.0.1:8787     # only the server itself can reach it
       - name: A server WEEX does not answer is left alone
         run: |
           if sudo WEEXBOT_ASK=0 WEEXBOT_PROBE=http://127.0.0.1:8790/blocked bash cloud/install.sh > out.txt 2>&1; then exit 1; fi
