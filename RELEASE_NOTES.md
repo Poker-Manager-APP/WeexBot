@@ -1,1 +1,1 @@
-v2.38: The TP moves about a second after a DCA fill (before: up to 30 s). Signals are read 2 to 3 s after a candle closes. Chart with your entry, TP and DCA levels. Price and PNL alerts on your phone.
+v2.39: The bot can run on a cloud server (guide in the repository, folder cloud), and Settings has a Move button that carries everything over except keys and password. Nothing changes on your PC if you do not use it.

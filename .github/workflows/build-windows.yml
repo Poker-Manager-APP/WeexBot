@@ -11,7 +11,57 @@ on:
 permissions:
   contents: write
 jobs:
+  server:
+    name: Cloud server version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pack it
+        run: |
+          mkdir -p dist fake
+          git archive --format=tar.gz --prefix=WeexBot/ -o dist/WeexBot-linux.tar.gz HEAD
+          (cd dist && sha256sum WeexBot-linux.tar.gz > WeexBot-linux.tar.gz.sha256)
+          cp dist/WeexBot-linux.tar.gz fake/ && python3 -c "import tb; print(tb.__version__)" > fake/version
+      - name: Does WEEX answer a data centre (for information)
+        run: curl -4 -s -o /dev/null -m 20 -w 'WEEX answered %{http_code}\n' https://api-contract.weex.com/capi/v3/market/time || true
+      - name: Install it the way the guide says
+        run: |
+          nohup python3 tests/fake_release_linux.py fake 8790 > /dev/null 2>&1 &
+          sleep 2
+          sudo WEEXBOT_ASK=0 WEEXBOT_UPDATE_API=http://127.0.0.1:8790 WEEXBOT_PROBE=http://127.0.0.1:8790/time bash cloud/install.sh
+          systemctl is-active weexbot && systemctl is-enabled weexbot
+          test "$(stat -c %U:%a /var/lib/weexbot)" = weexbot:700
+          test "$(sudo stat -c %U:%a /var/lib/weexbot/vault.bin)" = weexbot:600
+          test "$(ps -o user= -p "$(systemctl show -p MainPID --value weexbot)")" = weexbot
+          ss -ltn | grep 8787 | grep -q 127.0.0.1 && ! ss -ltn | grep 8787 | grep -q '0.0.0.0'
+      - name: A server WEEX does not answer is left alone
+        run: |
+          if sudo WEEXBOT_ASK=0 WEEXBOT_PROBE=http://127.0.0.1:8790/blocked bash cloud/install.sh > out.txt 2>&1; then exit 1; fi
+          grep -q "Nothing was installed" out.txt
+      - name: It starts again when it is killed
+        run: |
+          sudo systemctl kill -s SIGKILL weexbot; sleep 15
+          curl -fs http://127.0.0.1:8787/ | grep -q app.js
+      - name: A real one-tap update
+        run: |
+          mkdir v99 && tar -xzf dist/WeexBot-linux.tar.gz -C v99 && sed -i 's/__version__ = .*/__version__ = "99.0"/' v99/WeexBot/tb/__init__.py
+          tar -czf fake/WeexBot-linux.tar.gz -C v99 WeexBot && echo 99.0 > fake/version
+          J='-s -b jar -c jar -H Content-Type:application/json -H X-TB:1'
+          curl $J http://127.0.0.1:8787/api/setup -d '{"password":"ci-password-123456"}'; echo
+          curl $J http://127.0.0.1:8787/api/update -d '{"password":"ci-password-123456"}'; echo
+          sleep 25
+          curl -fs http://127.0.0.1:8787/review | head -c 400; echo
+          sudo journalctl -u weexbot -n 20 --no-pager
+          readlink /opt/weexbot/current | grep -q 99.0
+          curl -fs $J http://127.0.0.1:8787/api/app | grep -q '"version": *"99.0"'
+          sudo journalctl -u weexbot --no-pager | grep -q 'updated: now running v99.0'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WeexBot-linux
+          path: dist/
   build:
+    needs: server
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -24,7 +74,7 @@ jobs:
       - name: Run the checks on Windows
         shell: pwsh
         run: |
-          foreach ($t in "test_strategy","test_bot","test_control","test_dashboard","test_app","test_market","test_weex_calls","test_weex_bot","test_coins","test_signal_ladder","test_hand_orders","test_manual_plan","test_bot_off","test_reverse","test_tp_auto","test_refused","test_dca_one","test_advisor","test_update","test_grid","test_range_tools","test_extras","test_own_orders","test_split","test_boot","test_dca_candle","test_live_prices","test_score","test_tune","test_fast") {
+          foreach ($t in "test_strategy","test_bot","test_control","test_dashboard","test_app","test_market","test_weex_calls","test_weex_bot","test_coins","test_signal_ladder","test_hand_orders","test_manual_plan","test_bot_off","test_reverse","test_tp_auto","test_refused","test_dca_one","test_advisor","test_update","test_grid","test_range_tools","test_extras","test_own_orders","test_split","test_boot","test_dca_candle","test_live_prices","test_score","test_tune","test_fast","test_cloud") {
             python "tests/$t.py"
             if ($LASTEXITCODE -ne 0) { throw "$t failed" }
           }
@@ -102,6 +152,10 @@ jobs:
           if (-not (Select-String -Path "$uh\bot.log" -Pattern "updated: now running" -Quiet)) { throw "the new version did not report itself" }
           Stop-Process -Name WeexBot -Force -ErrorAction SilentlyContinue
           Stop-Process -Id $srv.Id -Force -ErrorAction SilentlyContinue
+      - uses: actions/download-artifact@v4
+        with:
+          name: WeexBot-linux
+          path: dist
       - name: Check the version number matches the tag
         if: github.event_name == 'release'
         shell: pwsh
@@ -113,7 +167,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.event.release.tag_name }}" dist\WeexBot.exe dist\WeexBot.exe.sha256 --clobber --repo "${{ github.repository }}"
+        run: gh release upload "${{ github.event.release.tag_name }}" dist\WeexBot.exe dist\WeexBot.exe.sha256 dist\WeexBot-linux.tar.gz dist\WeexBot-linux.tar.gz.sha256 --clobber --repo "${{ github.repository }}"
       - name: Publish this version if it is new
         if: github.event_name == 'push'
         shell: pwsh
@@ -123,5 +177,5 @@ jobs:
           $v = python -c "import tb; print(tb.__version__)"
           gh release view "v$v" --repo "${{ github.repository }}" *> $null
           if ($LASTEXITCODE -eq 0) { "v$v is already published: nothing to do"; exit 0 }
-          gh release create "v$v" dist\WeexBot.exe dist\WeexBot.exe.sha256 --target "${{ github.sha }}" --title "v$v" --notes-file RELEASE_NOTES.md --repo "${{ github.repository }}"
+          gh release create "v$v" dist\WeexBot.exe dist\WeexBot.exe.sha256 dist\WeexBot-linux.tar.gz dist\WeexBot-linux.tar.gz.sha256 --target "${{ github.sha }}" --title "v$v" --notes-file RELEASE_NOTES.md --repo "${{ github.repository }}"
           if ($LASTEXITCODE -ne 0) { throw "publishing v$v failed" }

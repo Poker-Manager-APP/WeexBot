@@ -27,7 +27,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import core
+from . import core, move
 
 WEB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 STATIC = {"/": ("app.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"),
@@ -247,7 +247,7 @@ def make_handler(app, auth):
                 self._drain(n)
                 return self._json(403, {"error": "request refused"})
             try:
-                if not 0 <= n <= MAX_BODY:
+                if not 0 <= n <= (move.MAX_BYTES if path == "/api/move/in" and self._authed() else MAX_BODY):
                     self._drain(n)
                     return self._json(413, {"error": "request too large"})
                 body = json.loads(self.rfile.read(n) or b"{}")
@@ -279,7 +279,7 @@ def make_handler(app, auth):
             if path == "/api/logout":
                 return self._json(200, {"ok": True}, (self._cookie("", 0),))
             if path not in ("/api/cmd", "/api/keys/set", "/api/keys/remove", "/api/mode", "/api/password", "/api/app", "/api/alert-test", "/api/reset-mode",
-                            "/api/exchange", "/api/update", "/api/backtest", "/api/finder", "/api/score"):
+                            "/api/exchange", "/api/update", "/api/backtest", "/api/finder", "/api/score", "/api/move/out", "/api/move/in"):
                 return self._json(404, {"error": "not found"})
             if not self._authed():
                 return self._signin()
@@ -357,6 +357,13 @@ def make_handler(app, auth):
                 except ValueError as e:
                     return self._json(400, {"error": str(e)})
                 return self._json(200, {"ok": True, "msg": msg})
+            if path in ("/api/move/out", "/api/move/in"):        # to another computer, or from one: no keys and no password are in the file
+                try:
+                    if path.endswith("out"):
+                        return self._json(200, {"ok": True, "file": app.move_out()})
+                    return self._json(200, {"ok": True, "msg": app.move_in(body.get("file"))})
+                except ValueError as e:
+                    return self._json(400, {"error": str(e)})
             if path == "/api/reset-mode":
                 msg = app.reset_mode()
                 app.submit("note", {"msg": "mode reset to defaults from the app", "alert": True}, wait=0)

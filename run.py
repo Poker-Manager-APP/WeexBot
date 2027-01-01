@@ -40,6 +40,7 @@ def main():
     ap.add_argument("--no-tray", action="store_true", help="no icon by the clock")
     ap.add_argument("--after-update", metavar="PID", help=argparse.SUPPRESS)        # started by the old version after a one-tap update
     ap.add_argument("--forget-password", action="store_true", help="forget the app password (keys are kept), then exit; create a new one in the app")
+    ap.add_argument("--set-password", action="store_true", help="type a new app password here in the terminal (a server has no browser for it), then exit")
     a = ap.parse_args()
     home = desktop.home(a.home)
     os.makedirs(home, exist_ok=True)
@@ -47,6 +48,20 @@ def main():
     load_env(os.path.join(home, ".env"))
     app = App(home, desktop.resource("config.example.toml"))
 
+    if a.set_password:
+        import getpass
+        while True:
+            pw = getpass.getpass("New app password (10 or more characters, nothing shows while you type): ")
+            if pw != getpass.getpass("The same password again: "):
+                print("The two are not the same. Try again.")
+                continue
+            try:
+                app.vault.set_password(pw)
+            except ValueError as e:
+                print(e)
+                continue
+            print("The app password is set.")
+            return
     if a.forget_password:
         app.vault.clear_password()
         print("The app password was removed. Start the bot and create a new one in the app. Your keys were kept.")
@@ -88,7 +103,7 @@ def main():
     worker = threading.Thread(target=app.run, daemon=True)
     worker.start()
     update.tidy()
-    if a.after_update:
+    if a.after_update or update.just_updated(home):
         print(f"updated: now running v{__version__}")
 
         def tell():

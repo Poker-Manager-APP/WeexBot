@@ -117,9 +117,14 @@ class Scorer:
         self.path, self.history, self.clock = path, history, clock
         self.lock, self.stop, self.wake = threading.Lock(), threading.Event(), threading.Event()
         self.sigs, self.err, self.thread, self.floor = [], None, None, 0.0
+        self.load()
+
+    def load(self):
+        """Reads the saved scorecard (at the start, and after a move from another computer)."""
         try:
-            with open(path, encoding="utf-8") as f:
-                self.sigs = [g for g in json.load(f) if g.get("id")]
+            with open(self.path, encoding="utf-8") as f:
+                need = set(new(0, "", 1, 1.0))                # a line with a part missing (a damaged file) is left out
+                self.sigs = [g for g in json.load(f) if isinstance(g, dict) and (g.get("id") == "cleared" or need <= set(g))]
         except (OSError, ValueError):
             pass
         if self.sigs and self.sigs[0].get("id") == "cleared":      # started again by hand at this time: nothing older comes back from the log

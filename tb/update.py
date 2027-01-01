@@ -10,7 +10,11 @@ How the swap works on Windows (v2.26): Windows lets a running program's file be 
 No script and no window are involved. If step 2 fails, the old file is put back and nothing has changed.
 Orders already on the exchange stay there while it restarts (a few seconds).
 
-Only the packaged program (WeexBot.exe) updates itself. Run with Python, it says to unzip the new version instead.
+On a cloud server (installed with cloud/install.sh) the same button works: the release's WeexBot-linux.tar.gz is checked against
+its checksum, unpacked beside the running version and tried out (its code must load), and only then becomes the one in use; the
+program closes and systemd starts it again with the new version. The version before it stays on the disk.
+
+Run with Python by hand, it says to unzip the new version instead.
 """
 import hashlib
 import json
@@ -19,6 +23,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import urllib.request
@@ -27,6 +32,7 @@ from . import __version__
 
 API = "/repos/{repo}/releases/latest"
 EXE, SUM = "WeexBot.exe", "WeexBot.exe.sha256"
+TAR, TARSUM = "WeexBot-linux.tar.gz", "WeexBot-linux.tar.gz.sha256"
 DEFAULT_REPO = "Poker-Manager-APP/WeexBot"     # where new versions are published; Settings > Program version can name another
 
 
@@ -63,11 +69,100 @@ def check(repo, get=_get):
     if not _ver(latest):
         raise ValueError(f"the latest release of {repo} has no version number")
     return {"current": __version__, "latest": latest.lstrip("v"), "newer": _ver(latest) > _ver(__version__),
-            "notes": str(rel.get("body") or "")[:2000], "exe": assets.get(EXE), "sum": assets.get(SUM)}
+            "notes": str(rel.get("body") or "")[:2000], "exe": assets.get(EXE), "sum": assets.get(SUM), "tar": assets.get(TAR), "tarsum": assets.get(TARSUM)}
 
 
 def frozen():
     return bool(getattr(sys, "frozen", False))
+
+
+def managed():
+    """The folder of a cloud installation (set by its systemd service), or None."""
+    root = os.environ.get("WEEXBOT_ROOT") or ""
+    return root if root and sys.platform != "win32" and os.path.isdir(os.path.join(root, "app")) else None
+
+
+def can_update():
+    return frozen() or bool(managed())
+
+
+def _fetch(url, sumurl, name, get):
+    """A release file, checked against its SHA-256 file."""
+    data = get(url, timeout=300)
+    want = (get(sumurl).decode("ascii", "replace").split() or [""])[0].strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", want) or hashlib.sha256(data).hexdigest() != want:
+        raise ValueError("the downloaded file does not match the release's SHA-256 checksum: nothing was changed")
+    return data
+
+
+def install_managed(repo, home, root, get=_get, run=subprocess.run):
+    """A cloud server's update: unpack beside the running version, try it out, then switch. The caller closes the program; systemd
+    starts the new version. Raises ValueError with the reason when nothing changed."""
+    info = check(repo, get)
+    if not info["newer"]:
+        raise ValueError(f"you already have the latest version ({__version__})")
+    if not info["tar"] or not info["tarsum"]:
+        raise ValueError(f"release {info['latest']} has no {TAR} with its checksum attached")
+    data = _fetch(info["tar"], info["tarsum"], TAR, get)
+    apps, new = os.path.join(root, "app"), os.path.join(root, "app", ".new")
+    shutil.rmtree(new, ignore_errors=True)
+    os.makedirs(new)
+    try:
+        import io
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as t:
+            t.extractall(new, filter="data")                   # refuses links and paths that leave the folder
+        src = os.path.join(new, "WeexBot")
+        py = os.path.join(root, "venv", "bin", "python")
+        cur = os.path.join(root, "current")
+
+        def reqs(d):
+            try:
+                with open(os.path.join(d, "requirements.txt")) as f:
+                    return f.read().split()
+            except OSError:
+                return None
+        if reqs(src) != reqs(cur):
+            r = run([py, "-m", "pip", "install", "--quiet", "--no-cache-dir", "-r", os.path.join(src, "requirements.txt")], capture_output=True, text=True, timeout=600)
+            if r.returncode:
+                raise ValueError("a part the new version needs could not be installed: " + (r.stderr or "")[-200:])
+        r = run([py, "-c", "import tb, tb.app; print(tb.__version__)"], cwd=src, capture_output=True, text=True, timeout=120)
+        if r.returncode or _ver((r.stdout or "").strip()) != _ver(info["latest"]):
+            raise ValueError("the new version does not start here, so the one running now stays: " + ((r.stderr or r.stdout or "")[-200:]))
+        dest = os.path.join(apps, info["latest"])
+        shutil.rmtree(dest, ignore_errors=True)
+        os.rename(src, dest)
+    except ValueError:
+        raise
+    except Exception as e:
+        raise ValueError(f"the new version could not be unpacked ({type(e).__name__}: {str(e)[:160]}): nothing was changed")
+    finally:
+        shutil.rmtree(new, ignore_errors=True)
+    link = os.path.join(root, "current.new")
+    if os.path.lexists(link):
+        os.remove(link)
+    was = os.path.realpath(os.path.join(root, "current"))
+    os.symlink(dest, link)
+    os.replace(link, os.path.join(root, "current"))            # from here on a start is the new version
+    for name in os.listdir(apps):                             # keep the new one and the one before it
+        d = os.path.join(apps, name)
+        if os.path.realpath(d) not in (os.path.realpath(dest), was):
+            shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(os.path.join(home, "update"), exist_ok=True)
+    with open(os.path.join(home, "update", "done"), "w") as f:
+        f.write(info["latest"])
+    return info["latest"]
+
+
+def just_updated(home):
+    """True once after an update on a cloud server."""
+    p = os.path.join(home, "update", "done")
+    try:
+        with open(p) as f:
+            v = f.read().strip()
+        os.remove(p)
+        return v == __version__
+    except OSError:
+        return False
 
 
 def _args(args):
@@ -96,10 +191,7 @@ def install(repo, home, get=_get, launch=None, exe_path=None, pid=None, args=Non
         raise ValueError(f"you already have the latest version ({__version__})")
     if not info["exe"] or not info["sum"]:
         raise ValueError(f"release {info['latest']} has no {EXE} with its {SUM} file attached")
-    data = get(info["exe"], timeout=300)
-    want = (get(info["sum"]).decode("ascii", "replace").split() or [""])[0].strip().lower()
-    if not re.fullmatch(r"[0-9a-f]{64}", want) or hashlib.sha256(data).hexdigest() != want:
-        raise ValueError("the downloaded file does not match the release's SHA-256 checksum: nothing was changed")
+    data = _fetch(info["exe"], info["sum"], EXE, get)
     folder = os.path.join(home, "update")
     os.makedirs(folder, exist_ok=True)
     new = os.path.join(folder, "WeexBot_new.exe")

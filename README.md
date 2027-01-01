@@ -1,4 +1,4 @@
-# Trading bot v2.38 (WEEX)
+# Trading bot v2.39 (WEEX)
 
 A trading bot that runs on your own computer and a control app you open on your phone or desktop.
 
@@ -11,6 +11,7 @@ A trading bot that runs on your own computer and a control app you open on your 
 - **Top 10 coins by volume** with an On/Off button each, and fast (5-minute) settings on every signal strategy. See section 4.
 - **Signal ladder** (new in v2.6): enters long or short when the fast signals agree, with the TP and the next DCA order resting on the exchange as limit orders, sized by each coin's volatility. See section 4.
 - **Review page** (new in v2.6): one read-only address with everything the bot has done, for a second pair of eyes. See section 8b.
+- **New in v2.39**: **the bot on a cloud server** (guide: [cloud/README.md](cloud/README.md)): one line installs it on a small Ubuntu server, where it starts by itself, starts again if it stops, and updates with the same button. **Move** (Settings): one file carries strategies, settings, open trades, history and the scorecard to another computer, without keys or password. Downloading it turns the bot here off, and it arrives switched off, so two bots never run one account. Connections share one list of pairs (less memory).
 - **New in v2.38**: **Faster reactions.** While an order could fill, the bot reads your open positions every second and checks at once when one changes, so after a DCA fill the TP moves about a second later (before: up to 30 seconds), and the TP of a new trade goes out as soon as the position shows on WEEX (before: about 20 seconds). Signals are read 2 to 3 seconds after each 5-minute candle closes (before: up to a minute). Buttons act at once. **Chart** on every position, strategy and pair in the top 10: 5m to 1D candles with your entry, TP, DCA, SL, liquidation price and alerts drawn in; touch it to read a candle. **Price alerts** on the Futures tab: one message when a price or the PNL of a position (or of all positions) is reached. They also work with Advisor on or the bot off.
 - **New in v2.37**: **Signal scorecard** (History > Signals, or Scorecard on the Futures tab): every signal is followed for 24 hours on 1-minute candles and scored. For each distance (0.5% to 5%) it shows how often the price went that far the signal's way before going that far against it (50% is a coin flip), how often it got there at all, how long that took and how far it went against you first; per coin and side, and by where the price was in its 24 h range. Signals still in the log from before this version are scored too. **Find settings** on each signal ladder and range reversal: tries hundreds of mixes of TP, DCA step, DCA orders, leverage (never more than yours) and sides on the older two thirds of 30 or 60 days, then runs the best ones on the newest third, which it has not seen. Only a pick that also beats your settings there gets a Use button.
 - **New in v2.36**: the app reloads itself after the bot is updated, on every phone and computer that has it open, and stays on the same tab. It waits while a form is open or something is being typed. (A page opened before v2.36 does not know this yet: reload it by hand one last time.)
@@ -693,6 +694,7 @@ python tests/test_dca_candle.py   one buy per 15-minute candle
 python tests/test_score.py     the signal scorecard
 python tests/test_tune.py      the settings finder against the code that trades
 python tests/test_fast.py      the fill watcher, looking right after a candle closes, price alerts, the chart
+python tests/test_cloud.py     moving to another computer, updates on a server
 python tests/test_live_prices.py  live prices, the pace of requests, open orders in one request, how long a check takes
 python tests/test_market.py       the market picture, against Coinalyze's documented answers
 ```

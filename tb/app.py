@@ -23,8 +23,8 @@ import urllib.request
 
 from . import ai, core, dashboard, market
 from . import vault as vaultmod
-from .exchange import WeexExchange, PaperExchange, LiveFeed, PriceFeed, FillWatch, feed_ids, EXCHANGES, PACE_BACKTEST
-from . import backtest, desktop, score, tune, update, __version__
+from .exchange import WeexExchange, PaperExchange, LiveFeed, PriceFeed, FillWatch, feed_ids, lend_markets, _weex_client, EXCHANGES, PACE_BACKTEST
+from . import backtest, desktop, move, score, tune, update, __version__
 
 MODES = ("paper", "dry_run", "live")
 
@@ -73,7 +73,7 @@ class App:
         self.bot, self.feed, self.cfg, self.server = None, None, None, None
         self.note, self.mode, self.fail = "starting", "paper", None
         self.restart, self.quit = threading.Event(), threading.Event()
-        self._wipe = False
+        self._wipe, self._move = False, None
         self.scorer = score.Scorer(os.path.join(home, "signals.json"), self._minutes)
         self._job_lock = threading.Lock()
 
@@ -157,7 +157,7 @@ class App:
         cfg = self.load_cfg()
         return {**self.exchange_info(), "alerts": dict(cfg["alerts"]), "fees": dict(cfg["fees"]), "poll_seconds": cfg["poll_seconds"],
                 "home_network": cfg["dashboard"]["host"] != "127.0.0.1", "session_hours": cfg["dashboard"]["session_hours"], "port": cfg["dashboard"]["port"],
-                "folder": self.home, "version": __version__, "update_repo": self._repo(), "can_update": update.frozen(),
+                "folder": self.home, "version": __version__, "update_repo": self._repo(), "can_update": update.can_update(), "cloud": bool(update.managed()),
                 "took": getattr(self.bot, "took", None), "prices": self._price_note(),
                 "can_boot": desktop.frozen() and sys.platform == "win32", "boot_start": self._boot(), "keep_awake": bool(self._local().get("keep_awake"))}
 
@@ -178,11 +178,12 @@ class App:
         return str(self._local().get("update_repo") or update.DEFAULT_REPO)
 
     def update_check(self):
-        return {**update.check(self._repo()), "repo": self._repo(), "can_update": update.frozen()}
+        return {**update.check(self._repo()), "repo": self._repo(), "can_update": update.can_update()}
 
     def update_install(self):
         """Downloads and checks the newer WeexBot.exe, then closes the program; the swap script starts the new one."""
-        v = update.install(self._repo(), self.home)
+        root = update.managed()
+        v = update.install_managed(self._repo(), self.home, root) if root else update.install(self._repo(), self.home)
         try:
             if self.bot:
                 self.bot.log("control", f"updating to v{v}: the program restarts in about half a minute. Orders on the exchange stay where they are", alert=True)
@@ -190,6 +191,28 @@ class App:
             pass
         update.close_soon(self)
         return f"v{v} downloaded and checked. The bot restarts with it in about half a minute: reload this page then"
+
+    # ---- moving to another computer
+    def move_out(self):
+        """Turns this bot off for good (until someone turns it on here) and gives the file that moves everything, keys excepted."""
+        bot = self.bot
+        if bot and self.mode != "paper" and not bot.S.get("off"):
+            r = bot.submit("bot_off", {}, 20.0)
+            if not r.get("ok") or not bot.S.get("off"):
+                raise ValueError("the bot could not be turned off just now, so nothing was exported: try again in a moment")
+        if bot:
+            bot.submit("note", {"msg": "the move file was downloaded"}, 5.0)      # (every command ends with the state written to disk)
+        self.scorer._save()
+        return move.pack(self.home, __version__)
+
+    def move_in(self, data):
+        """Takes a move file. The bot restarts with it, switched off."""
+        what = move.check(data)
+        self._move = data
+        self.restart.set()
+        return (f"{what['strategies']} strategies and everything the bot knew are moved in from v{what['from']}. The bot restarts with them, switched off"
+                + (". Add the WEEX keys under Settings > API keys next" if what["mode"] != "paper" and self._missing_keys() else "")
+                + ". Turn it on here only when the other one is off")
 
     def set_app_settings(self, ch):
         """ch may hold: ntfy_topic, heartbeat_url, fees {..}, poll_seconds, home_network, session_hours. Returns what was done."""
@@ -350,10 +373,16 @@ class App:
         """A connection of its own for past candles (backtests, the settings finder, the scorecard): the bot's is left alone."""
         with self._job_lock:
             if getattr(self, "_bt_feed", None) is None:
-                self._bt_feed = self._paper_feed()
+                mine = self._client()
+                self._bt_feed = LiveFeed(lend_markets(mine, _weex_client())) if mine is not None and self._paper_feed is LiveFeed else self._paper_feed()
                 if hasattr(getattr(self._bt_feed, "x", None), "rateLimit"):
                     self._bt_feed.x.rateLimit = PACE_BACKTEST         # and a smaller share of what WEEX allows
             return self._bt_feed
+
+    def _client(self):
+        """The running bot's own connection, or None."""
+        ex = getattr(self.bot, "ex", None)
+        return getattr(ex, "x", None) or getattr(getattr(ex, "feed", None), "x", None)
 
     def _past(self, sym, days, progress=None):
         """5-minute candles of the last `days` days plus what the signals need before them."""
@@ -500,7 +529,7 @@ class App:
         prof = EXCHANGES[self.exchange()]
         if kid not in prof["keys"]:
             return "it is used when the exchange is switched to " + next((v["name"] for v in EXCHANGES.values() if kid in v["keys"]), "it")
-        if self.mode != "paper":
+        if self.mode != "paper" or self.bot is None:              # (not running: it was waiting for exactly this)
             self.restart.set()
             return f"the bot is restarting with the new {prof['name']} key"
         return "it is used once the mode is Read-only or LIVE"
@@ -559,6 +588,7 @@ class App:
 
         def connect():
             ex = self._weex(*creds, read_only=True)
+            lend_markets(self._client(), ex.x)
             ex.load()
             return ex.x
 
@@ -671,6 +701,13 @@ class App:
     def run(self):
         while not self.quit.is_set():
             self.restart.clear()
+            if self._move:
+                data, self._move = self._move, None
+                try:
+                    move.unpack(self.home, data)
+                    self.scorer.load()
+                except Exception as e:
+                    print(time.strftime("%H:%M:%S"), "the move file could not be written:", repr(e)[:300])
             try:
                 bot = self.build()
             except Exception as e:

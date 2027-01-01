@@ -126,6 +126,15 @@ def _weex_client(api_key="", secret="", passphrase=""):
     return ccxt.weex(cfg)
 
 
+def lend_markets(src, dst):
+    """Gives client `dst` the list of pairs `src` has already read: no second download, and one copy in memory."""
+    if getattr(src, "markets", None):
+        for k in ("markets", "markets_by_id", "symbols", "ids", "currencies", "currencies_by_id", "codes"):
+            if hasattr(src, k):
+                setattr(dst, k, getattr(src, k))
+    return dst
+
+
 SPLIT_SYMBOLS = {"1000PEPE/USDT:USDT"}       # pairs whose orders are split under WEEX's max order size (10,000,000 for 1000PEPE)
 
 

@@ -760,12 +760,16 @@ function programCards() {
     <div class="row">${a.boot_start ? `<button data-act="boot-off">Turn off start with Windows</button>` : `<button class="pri" data-act="boot-on"${LOCAL ? "" : " disabled"}>Turn on start with Windows</button>`}
       <button data-act="appset-refresh">Check again</button><button data-act="awake-${a.keep_awake ? "off" : "on"}">${a.keep_awake ? "Let it sleep" : "Keep awake"}</button></div>
     ${!a.boot_start && !LOCAL ? `<div class="sub">Turn this on at the computer itself.</div>` : ""}</div>` : ""}
+  <div class="card"><h2>${a.cloud ? "Move in from another computer" : "Move to a cloud server"}</h2>
+    <div class="sub">${a.cloud ? "This bot runs on a cloud server. To bring over the strategies, settings, open trades and history of your other bot, download its move file there (Settings, same place) and load it here."
+      : "On a cloud server the bot keeps running when this computer is off, restarts or loses its connection. Set the server up first (the guide is in the update source, folder cloud). Then download the move file here and load it there: strategies, settings, open trades and history come along, keys and the password do not."}</div>
+    <div class="row"><button data-act="mv-out"${a.can_edit_access ? "" : " disabled"}>Download the move file</button><button data-act="mv-in"${a.can_edit_access ? "" : " disabled"}>Load a move file</button></div></div>
   <div class="card"><h2>Program version</h2>
     ${kv("Version", "v" + esc(a.version || "?"))}${kv("Update source", a.update_repo ? esc(a.update_repo) : "not set")}
     ${UPD ? (UPD.error ? `<div class="sub bad">${esc(UPD.error)}</div>` : UPD.newer
       ? `<div class="sub"><b class="good">v${esc(UPD.latest)} is available.</b>${UPD.notes ? "<br>" + esc(UPD.notes).replace(/\n/g, "<br>") : ""}</div>`
       : `<div class="sub">You have the latest version (v${esc(UPD.latest)} is the newest).</div>`) : ""}
-    <div class="sub">${a.can_update ? "Install downloads the new WeexBot.exe, checks it, and restarts the bot with it (about half a minute). Orders on the exchange stay where they are."
+    <div class="sub">${a.cloud ? "Install downloads the new version to the server, checks it, tries it out and restarts the bot with it (about half a minute). Orders on the exchange stay where they are." : a.can_update ? "Install downloads the new WeexBot.exe, checks it, and restarts the bot with it (about half a minute). Orders on the exchange stay where they are."
       : "Run with Python: updates are installed by unzipping the new version."}</div>
     <div class="row"><button data-act="u-check">Check for update</button>${UPD && UPD.newer && a.can_update ? `<button class="pri" data-act="u-install"${a.can_edit_access ? "" : " disabled"}>Install v${esc(UPD.latest)}</button>` : ""}
       <button data-act="u-repo"${a.can_edit_access ? "" : " disabled"}>Update source</button></div></div>`;
@@ -1534,6 +1538,26 @@ const ACTIONS = {
   chart: d => chartOpen(d.sym),
   "ch-tf": d => chartOpen(CH.symbol, d.tf),
   "ch-alert": () => { const v = $("ch_alert").value, s = CH.symbol; if (v === "") return toast("Type a price first.", true); cmd("palert_add", {kind: "price", symbol: s, value: Number(v)}); },
+  "mv-out": () => openSheet(`<h3>Download the move file?</h3><p><b>This turns the bot here off,</b> and it stays off until you turn it on here again: two bots must never trade one account. Open positions stay open, and orders already on ${esc(EXN())} stay there. The file holds no keys and no password.</p>
+      <label class="f">Your app password<input type="password" id="kp" autocomplete="current-password"></label>${acts("Turn off and download", true)}`, async () => {
+        const password = $("kp").value;
+        closeSheet(); toast("Preparing the file...", false, true);
+        const r = await post("api/move/out", {password});
+        if (r.status === 401) return showLogin(r.body);
+        if (r.status !== 200) return toast(r.body.error || "no answer from the bot", true);
+        const u = URL.createObjectURL(new Blob([JSON.stringify(r.body.file)], {type: "application/json"})), l = document.createElement("a");
+        l.href = u; l.download = "weexbot-move.json"; document.body.appendChild(l); l.click(); l.remove();
+        setTimeout(() => URL.revokeObjectURL(u), 60000);
+        toast("Downloaded: weexbot-move.json. The bot here is off."); tick();
+      }),
+  "mv-in": () => openSheet(`<h3>Load a move file</h3><p>Everything this bot has now (strategies, settings, history) is replaced by what is in the file; a copy of it stays on the computer. The bot restarts switched off. Keys are not in the file: add them under API keys.</p>
+      <label class="f">The file<input type="file" id="mvf" accept=".json,application/json"></label>
+      <label class="f">Your app password<input type="password" id="kp" autocomplete="current-password"></label>${acts("Load", true)}`, async () => {
+        const f = $("mvf").files[0], password = $("kp").value;
+        if (!f) return toast("Choose the file first.", true);
+        let file; try { file = JSON.parse(await f.text()); } catch (e) { return toast("That is not a move file.", true); }
+        if (await call("api/move/in", {file, password})) { META = null; tab = "overview"; }
+      }),
   "pa-new": () => alertSheet(),
   "pa-del": d => cmd("palert_del", {id: d.id}),
   fi: d => { finderSheet(strat(d.id)); finderPoll(d.id); },
