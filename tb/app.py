@@ -23,7 +23,7 @@ import urllib.request
 
 from . import ai, core, dashboard, market
 from . import vault as vaultmod
-from .exchange import WeexExchange, PaperExchange, LiveFeed, PriceFeed, feed_ids, EXCHANGES, PACE_BACKTEST
+from .exchange import WeexExchange, PaperExchange, LiveFeed, PriceFeed, FillWatch, feed_ids, EXCHANGES, PACE_BACKTEST
 from . import backtest, desktop, score, tune, update, __version__
 
 MODES = ("paper", "dry_run", "live")
@@ -51,6 +51,14 @@ def notifier(topic, exchange="WEEX", app_url=""):
     return send
 
 
+def next_check(now, every):
+    """When the bot looks again: after `every` seconds, or right after the next 5-minute candle has closed when that is sooner."""
+    close = (now // 300 + 1) * 300 + core.SETTLE + 0.3
+    if close - 300 > now:                                           # a candle closed a moment ago and is not read yet
+        close -= 300
+    return min(now + every, close)
+
+
 class App:
     def __init__(self, home, example_config, env=None, sealer=None, make_paper_feed=LiveFeed, start_market=market.start,
                  make_weex=WeexExchange, make_prices=PriceFeed):
@@ -61,7 +69,7 @@ class App:
             shutil.copyfile(example_config, self.config_path)
         self.vault = vaultmod.Vault(os.path.join(home, "vault.bin"), sealer=sealer, env=env)
         self._paper_feed, self._weex, self._start_market = make_paper_feed, make_weex, start_market
-        self._make_prices, self.price_feed = make_prices, None
+        self._make_prices, self.price_feed, self.fills = make_prices, None, None
         self.bot, self.feed, self.cfg, self.server = None, None, None, None
         self.note, self.mode, self.fail = "starting", "paper", None
         self.restart, self.quit = threading.Event(), threading.Event()
@@ -155,7 +163,8 @@ class App:
 
     def _price_note(self):
         f = self.price_feed
-        return None if not f else {"age": round(min(f.age(), 1e6), 1), "err": f.err, "used": f.used, "every": f.FAST}
+        return None if not f else {"age": round(min(f.age(), 1e6), 1), "err": f.err, "used": f.used, "every": f.FAST,
+                                    "fills": self.fills and {"err": self.fills.err, "seen": self.fills.seen}}
 
     def _boot(self):
         try:
@@ -364,8 +373,31 @@ class App:
         return m5, f
 
     def _minutes(self, sym, since_ms, until_ms):
-        """1-minute candles for the scorecard."""
-        return self._past_feed().history(sym, "1m", since_ms, until_ms)
+        """1-minute candles for the scorecard. The last 16 hours come in one light request, older ones in pages."""
+        f, need = self._past_feed(), int(time.time() * 1000 - since_ms) // 60_000 + 2
+        if need <= 990 and hasattr(f, "candles"):
+            return [r for r in f.candles(sym, "1m", need) if since_ms <= r[0] < until_ms]
+        return f.history(sym, "1m", since_ms, until_ms)
+
+    # ---- the price chart
+    CHART_TF = {"5m": 300, "15m": 900, "1h": 3600, "4h": 14400, "1d": 86400}
+
+    def candles(self, sym, tf):
+        """What the chart draws: the last 150 candles of one pair, the one still open included. Kept for a few seconds."""
+        if tf not in self.CHART_TF:
+            raise ValueError("that candle length is not available")
+        if not re.fullmatch(r"[A-Za-z0-9]{1,30}/USDT:USDT", str(sym or "")):
+            raise ValueError("that is not a futures pair")
+        kept = self.__dict__.setdefault("_chart", {})
+        hit = kept.get((sym, tf))
+        if not hit or time.time() - hit[0] > 4:
+            f = self._past_feed()
+            if not f.has_symbol(sym):
+                raise ValueError("WEEX has no such futures pair")
+            if len(kept) > 60:
+                kept.clear()
+            hit = kept[(sym, tf)] = (time.time(), f.candles(sym, tf, 150))
+        return {"symbol": sym, "tf": tf, "secs": self.CHART_TF[tf], "rows": hit[1]}
 
     # ---- settings finder: many settings of one strategy over past candles, checked on days it did not learn from
     def finder_status(self):
@@ -510,11 +542,36 @@ class App:
                 bot.log("bank", f"{b['coin']} cannot be withdrawn on '{b['network']}' right now ({prof['name']} lists: {nets}). Profit will wait "
                                 f"in the spot wallet and the transfer will keep retrying until the destination is fixed in Settings.", alert=True)
         self._score(bot, mode)
+        self._watch_fills(mode, None if mode == "paper" else creds)
         bot.control = True            # the server hands status only to a signed-in session, so the full rules always travel
         if hasattr(ex, "wallet_includes_upnl"):
             ex.wallet_includes_upnl = bool(bot.S["account"].get("wallet_includes_upnl", False))
         self.cfg, self.mode, self.bot = cfg, mode, bot
         return bot
+
+    def _watch_fills(self, mode, creds):
+        """Starts (or stops) the watcher that wakes the bot about a second after an order fills. On WEEX only: demo fills happen in the bot."""
+        if self.fills:
+            self.fills.stop.set()
+            self.fills = None
+        if mode == "paper" or self._weex is not WeexExchange:
+            return
+
+        def connect():
+            ex = self._weex(*creds, read_only=True)
+            ex.load()
+            return ex.x
+
+        def could_fill():
+            b = self.bot
+            return bool(b and b.status and (b.orders or b.status.get("positions")))
+
+        def wake():
+            b = self.bot
+            if b:
+                b._orders_stale = b.nudge = True
+                b.poke.set()
+        self.fills = FillWatch(connect, could_fill, wake).start()
 
     def _score(self, bot, mode):
         """Signals go to the scorecard from here on, and the ones still in the bot's log are scored as well."""
@@ -625,9 +682,11 @@ class App:
             next_step, failures = 0.0, 0
             while not (self.quit.is_set() or self.restart.is_set()):
                 try:
-                    bot.drain()                                       # commands from the control app run here, between steps
-                    if time.time() >= next_step:
-                        next_step = time.time() + self.cfg["poll_seconds"]
+                    if bot.drain():                                   # commands from the control app run here, between steps
+                        next_step = min(next_step, time.time() + 0.5)     # and a check follows right after, so the screen shows what they did
+                    if time.time() >= next_step or bot.nudge:         # nudge: a position changed on the exchange (an order filled)
+                        bot.nudge = False
+                        next_step = next_check(time.time(), self.cfg["poll_seconds"])
                         bot.step()
                         if getattr(bot, "yielded", False):            # the check stopped early to let a command run: finish it right after
                             next_step = time.time() + 1
@@ -652,7 +711,8 @@ class App:
                             bot.notify("error", f"The bot has failed {failures} checks in a row: {repr(e)[:200]}. The goal and floor are not being watched until this clears.")
                         except Exception:
                             pass
-                time.sleep(0.5)
+                bot.poke.wait(max(0.05, min(0.5, next_step - time.time())))      # a tap in the app or a fill ends the wait
+                bot.poke.clear()
             try:
                 bot.save()
             except Exception:
@@ -664,6 +724,8 @@ class App:
                     os.remove(self._state_path(self.mode))
                 except OSError:
                     pass
+        if self.fills:
+            self.fills.stop.set()
         self.scorer.stop.set()
         self.scorer.wake.set()
         if self.feed:

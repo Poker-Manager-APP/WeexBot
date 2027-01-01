@@ -25,7 +25,7 @@ import secrets
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from . import core
 
@@ -36,7 +36,7 @@ STATIC = {"/": ("app.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "
           "/apple-touch-icon.png": ("apple-touch-icon.png", "image/png")}
 COMMANDS = {"hand_ladder", "bot_off", "bot_on", "advisor_on", "advisor_off", "pause", "resume", "close", "close_all", "cash_out", "strategy_set", "strategy_add", "strategy_delete",
             "strategy_reset_score", "strategy_copy", "settings_set", "change_cancel", "logout_all", "coin_on", "coin_off", "coin_rule", "paper_reset",
-            "order", "order_cancel"}
+            "order", "order_cancel", "palert_add", "palert_del"}
 BANK_KEYS = {"destination", "coin", "network", "address"}
 FORWARDED = ("X-Forwarded-For", "X-Forwarded-Proto", "X-Forwarded-Host", "X-Real-Ip", "Forwarded", "Cf-Connecting-Ip", "Cf-Ray")
 MAX_BODY = 64 * 1024
@@ -177,7 +177,7 @@ def make_handler(app, auth):
                     body = f.read()
                 return self._send(200, body.replace(b'data-page=""', f'data-page="{PAGE}"'.encode(), 1) if path == "/" else body, ctype)
             if path not in ("/api/status", "/api/live", "/api/meta", "/api/keys", "/api/app", "/api/report", "/review", "/api/update", "/api/backtest",
-                            "/api/finder", "/api/score"):
+                            "/api/finder", "/api/score", "/api/candles"):
                 return self._json(404, {"error": "not found"})
             if path in ("/api/report", "/review") and self._local():   # the review page: read-only, no keys in it, and without a password
                 return self._json(200, app.report() if hasattr(app, "report") else app.status())   # only for a browser on the bot's own computer
@@ -195,6 +195,14 @@ def make_handler(app, auth):
                 return self._json(200, app.report() if hasattr(app, "report") else app.status())
             if path == "/api/backtest":
                 return self._json(200, app.backtest_status() if hasattr(app, "backtest_status") else {})
+            if path == "/api/candles":
+                q = parse_qs(urlparse(self.path).query)
+                try:
+                    return self._json(200, app.candles((q.get("symbol") or [""])[0], (q.get("tf") or ["15m"])[0]))
+                except ValueError as e:
+                    return self._json(400, {"error": str(e)})
+                except Exception as e:
+                    return self._json(502, {"error": f"the candles could not be read ({type(e).__name__}): {str(e)[:120]}"})
             if path == "/api/finder":
                 return self._json(200, app.finder_status())
             if path == "/api/score":

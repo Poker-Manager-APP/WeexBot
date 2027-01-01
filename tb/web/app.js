@@ -453,7 +453,7 @@ function posCard(p, s) {                         // a position, with the fields 
     extra = `${adds.length} ${p.managed === "ladder" ? "DCA" : "add"} order${adds.length > 1 ? "s" : ""} open · next at ${px(oAt(next))}`;
   }
   return `<div class="pcard">
-    <div class="phead"><div><b>${esc(sym(p.symbol))}</b> <span class="chip ${p.side === "long" ? "long" : "short"}">${cap1(p.side)}</span>${p.leverage ? ` <span class="chip">${levx(p)}</span>` : ""}</div>
+    <div class="phead"><div><b>${esc(sym(p.symbol))}</b> <span class="chip ${p.side === "long" ? "long" : "short"}">${cap1(p.side)}</span>${p.leverage ? ` <span class="chip">${levx(p)}</span>` : ""} ${chartBtn(p.symbol)}</div>
       <span class="sub">${p.owner ? esc(p.owner) : "Manual"}</span></div>
     <div class="pgrid two"><div><div class="k">Unrealized PNL (USDT)</div><div class="v2 ${pnlc(p.upnl)}">${signed(p.upnl)}</div></div>
       <div class="ra"><div class="k">ROI</div><div class="v2 ${pnlc(p.upnl)}">${roi == null ? "-" : pct(roi, 2)}</div></div></div>
@@ -502,7 +502,7 @@ function overview(s) {
     for (const p of pos) h += (p.orders || []).map(x => orderRow(x, p)).join("");
     h += other.map(x => orderRow(x, null)).join("");
   }
-  h += `</div><div class="card"><h2>Account TP &amp; trailing stop</h2>
+  h += `</div>` + alertsCard(s) + `<div class="card"><h2>Account TP &amp; trailing stop</h2>
     <div class="track"><div class="fill" style="width:${at(s.equity)}%"></div>
       <div class="mark" style="left:${at(s.base)}%"><span>start</span></div>
       ${s.floor ? `<div class="mark up" style="left:${at(s.floor)}%"><span>stop</span></div>` : ""}
@@ -559,7 +559,8 @@ function coinsPanel(s) {
         ? `<button class="small" data-act="of-open" data-sym="${esc(r.symbol)}" data-side="${esc(r.side)}">Add</button>
            <button class="small" data-act="of-open" data-sym="${esc(r.symbol)}" data-side="${r.side === "long" ? "short" : "long"}">Close</button>`
         : `<button class="small long" data-act="of-open" data-sym="${esc(r.symbol)}" data-side="long">Open long</button>
-           <button class="small short" data-act="of-open" data-sym="${esc(r.symbol)}" data-side="short">Open short</button>`}</div></div>
+           <button class="small short" data-act="of-open" data-sym="${esc(r.symbol)}" data-side="short">Open short</button>`}
+        <button class="small" data-act="chart" data-sym="${esc(r.symbol)}">Chart</button></div></div>
       <div class="r ctl"><div class="k">Auto</div><button class="small sw${r.on ? " pri" : ""}" data-act="coin" data-sym="${esc(r.symbol)}">${r.on ? "On" : "Off"}</button></div></div>`;
   });
   return h + `<div class="sub" style="margin-top:8px">24h volume in USDT${s.top_at ? ", updated " + tm(s.top_at) : ""}. Total position size is capped at ${s.max_account_leverage}x equity (Settings &gt; Risk control); past that, new orders are smaller or skipped.</div></div>`;
@@ -650,6 +651,7 @@ function strategyCards(s) {
       <div class="row ctl"><button class="small" data-act="s-edit" data-id="${esc(x.id)}">Edit</button>
         <button class="small" data-act="s-toggle" data-id="${esc(x.id)}">${x.enabled ? "Turn off" : "Turn on"}</button>
         <button class="small" data-act="s-trade" data-id="${esc(x.id)}">${x.trade ? "Stop auto-trade" : "Start auto-trade"}</button>
+        <button class="small" data-act="chart" data-sym="${esc(x.symbol)}">Chart</button>
         <button class="small" data-act="s-copy" data-id="${esc(x.id)}">Copy to other pairs</button>
         ${CAN_BT.includes(x.kind) ? `<button class="small" data-act="bt" data-id="${esc(x.id)}">Backtest</button>` : ""}
         ${SLAD.includes(x.kind) ? `<button class="small" data-act="fi" data-id="${esc(x.id)}">Find settings</button>` : ""}
@@ -782,7 +784,7 @@ const coinOf = s => s.split("/")[0];
 const HOW = {"max loss": "Max loss per trade", grid: "Grid stopped", reversed: "Reversed (signals turned)", target: "TP", sale: "TP", stop: "SL", liquidated: "Liquidation", "time limit": "Max holding time", "closed by hand": "Manual close",
              "closed outside the bot": "Closed on the exchange", "closed outside the ladder": "Closed on the exchange", "closed at the goal": "Account TP",
              "closed at the floor": "Trailing stop", "closed at the cash-out": "Take profit now"};
-const KIND = {floor: "trailing stop", goal: "account TP", bank: "transfer", cap: "limit"};
+const KIND = {alert: "price alert", floor: "trailing stop", goal: "account TP", bank: "transfer", cap: "limit"};
 
 function log(s) {
   const tr = (s.trades || []).slice().reverse();
@@ -1096,6 +1098,161 @@ function editStrategy(x) {
             v => cmd("strategy_set", {id: x.id, fields: v}));
 }
 
+// ---------------------------------------------------------------- price chart
+let CH = null, chartTf = "15m", chartTimer = 0;
+const TFS = {"5m": "5m", "15m": "15m", "1h": "1h", "4h": "4h", "1d": "1D"};
+const livePrice = s => { const p = (S.positions || []).find(x => x.symbol === s), t = (S.top || []).find(x => x.symbol === s); return (S.prices || {})[s] || (p && p.mark) || (t && t.last) || null; };
+function chartLines(s) {                          // every price of yours on this pair: [name, price, colour, dashes]
+  const out = [], add = (k, v, c, dash) => { if (v > 0) out.push({k, v, c, dash}); };
+  const ps = (S.positions || []).filter(p => p.symbol === s), two = ps.length > 1;
+  for (const p of ps) {
+    const w = two ? " " + p.side : "";
+    add("Entry" + w, p.entry, "--ink", "");
+    for (const o of p.orders || []) add((o.role === "target" ? "TP" : o.role === "stop" ? "SL" : o.role === "close" ? "Close" : "DCA") + w, oAt(o), o.role === "target" || o.role === "close" ? "--good" : o.role === "stop" ? "--bad" : "--warn", "5 4");
+    add("Liq." + w, p.liq, "--bad", "2 3");
+  }
+  for (const o of S.other_orders || []) if (o.symbol === s) add("Order", oAt(o), "--warn", "5 4");
+  if (!ps.length) for (const x of S.strategies || []) {
+    const l = x.lad;
+    if (x.symbol === s && l && !l.live) { add("Entry*", l.avg, "--ink", ""); add("TP*", l.tp, "--good", "5 4"); if (l.levels && l.levels[l.rungs - 1]) add("DCA*", l.levels[l.rungs - 1], "--warn", "5 4"); }
+  }
+  for (const a of S.palerts || []) if (a.kind === "price" && a.symbol === s) add("Alert", a.value, "--bar", "1 4");
+  return out;
+}
+function chartOpen(symbol, tf) {
+  if (tf) chartTf = tf;
+  CH = {symbol, tf: chartTf, rows: CH && CH.symbol === symbol && CH.tf === chartTf ? CH.rows : null, at: 0, pick: null, err: null};
+  openSheet(`<div class="ohead"><h3 style="margin:0">${esc(sym(symbol))}</h3><b id="chlast"></b></div>
+    <div class="lvls" style="margin-top:10px">${Object.entries(TFS).map(([k, v]) => `<button class="small${k === chartTf ? " pri" : ""}" data-act="ch-tf" data-tf="${k}">${v}</button>`).join("")}</div>
+    <div class="sub" id="chread" style="min-height:20px;margin-top:8px"></div><div id="chart" tabindex="0" role="img" aria-label="Price chart of ${esc(sym(symbol))}"></div><div id="chlist"></div>
+    <div class="unit ctl" style="margin-top:12px"><input type="number" inputmode="decimal" step="any" id="ch_alert" placeholder="Price" aria-label="Alert price"><button class="small" data-act="ch-alert">Alert me at this price</button></div>
+    <div class="acts"><button data-act="cancel">Close</button></div>`);
+  if (document.activeElement) document.activeElement.blur();
+  const c = $("chart"), at = e => { const r = c.getBoundingClientRect(); chartPick(e.clientX - r.left); };
+  c.addEventListener("pointerdown", at);
+  c.addEventListener("pointermove", at);
+  c.addEventListener("pointerleave", () => { if (CH) { CH.pick = null; chartDraw(); } });
+  c.addEventListener("keydown", e => { if (CH && CH.show && (e.key === "ArrowLeft" || e.key === "ArrowRight")) { e.preventDefault(); const n_ = CH.show.length, i = CH.pick == null ? n_ : CH.pick; CH.pick = Math.max(0, Math.min(n_ - 1, i + (e.key === "ArrowLeft" ? -1 : 1))); chartDraw(); } });
+  chartDraw();
+  chartLoad();
+  clearInterval(chartTimer);
+  chartTimer = setInterval(chartBeat, 1000);
+}
+const chartUp = () => CH && !$("sheet").hidden && $("chart");
+function chartBeat() {                            // the last candle follows the live price; the candles are read again every 20 seconds and when a new one starts
+  if (!chartUp()) { clearInterval(chartTimer); CH = null; return; }
+  if (document.hidden) return;
+  const r = CH.rows, last = r && r[r.length - 1], now = Date.now();
+  if (last && livePrice(CH.symbol)) {
+    const p = livePrice(CH.symbol);
+    if (now < last[0] + CH.secs * 1000) { last[4] = p; last[2] = Math.max(last[2], p); last[3] = Math.min(last[3], p); }
+    chartDraw();
+  }
+  if (now - CH.at > (last && now > last[0] + CH.secs * 1000 + 1500 ? 3000 : 20000)) chartLoad();
+}
+async function chartLoad() {
+  const me = CH;
+  me.at = Date.now();
+  try {
+    const r = await fetch(`api/candles?symbol=${encodeURIComponent(me.symbol)}&tf=${me.tf}`, {cache: "no-store", credentials: "same-origin"}), j = await r.json();
+    if (CH !== me) return;
+    if (r.status === 200) { me.rows = j.rows; me.secs = j.secs; me.err = null; } else me.err = j.error || "no candles";
+  } catch (e) { if (CH === me) me.err = "no connection to the bot"; }
+  if (chartUp()) chartDraw();
+}
+function chartPick(x) {
+  if (!CH || !CH.show) return;
+  CH.pick = Math.max(0, Math.min(CH.show.length - 1, Math.floor((x - 2) / CH.step)));
+  chartDraw();
+}
+function niceTicks(lo, hi, k) {
+  const raw = (hi - lo) / k, mag = Math.pow(10, Math.floor(Math.log10(raw))), st = [1, 2, 2.5, 5, 10].map(m => m * mag).find(s => s >= raw), out = [];
+  for (let v = Math.ceil(lo / st) * st; v <= hi; v += st) out.push(v);
+  return out;
+}
+function chartDraw() {
+  const box = $("chart");
+  if (!box || !CH) return;
+  if (!CH.rows || !CH.rows.length) { box.innerHTML = `<div class="empty" style="height:280px;padding-top:120px;text-align:center">${esc(CH.err || "Loading candles.")}</div>`; return; }
+  const W = Math.max(280, box.clientWidth), H = 290, R = 64, B = 20, T = 8, pw = W - R, ph = H - T - B;
+  const show = CH.show = CH.rows.slice(-Math.min(CH.rows.length, Math.floor(pw / 4))), step = CH.step = (pw - 4) / show.length, bw = Math.max(1.5, Math.min(9, step - 1.5));
+  const now = livePrice(CH.symbol) || show[show.length - 1][4], lines = chartLines(CH.symbol);
+  let lo = Math.min(now, ...show.map(r => r[3])), hi = Math.max(now, ...show.map(r => r[2]));
+  const span = Math.max(hi - lo, now * 0.002), l0 = lo, h0 = hi;
+  for (const l of lines) if (l.v >= l0 - 0.6 * span && l.v <= h0 + 0.6 * span) { lo = Math.min(lo, l.v); hi = Math.max(hi, l.v); }
+  const pad = 0.05 * (hi - lo || now * 0.002);
+  lo -= pad; hi += pad;
+  const y = v => T + (hi - v) / (hi - lo) * ph, x = i => 2 + step * (i + 0.5), f = v => v.toFixed(1);
+  let wu = "", wd = "", bu = "", bd = "";
+  show.forEach((r, i) => {
+    const up = r[4] >= r[1], a = y(Math.max(r[1], r[4])), h_ = Math.max(1, Math.abs(y(r[1]) - y(r[4]))), w = `M${f(x(i))} ${f(y(r[2]))}V${f(y(r[3]))}`, b = `M${f(x(i) - bw / 2)} ${f(a)}h${f(bw)}v${f(h_)}h-${f(bw)}z`;
+    if (up) { wu += w; bu += b; } else { wd += w; bd += b; }
+  });
+  const day = CH.secs >= 14400, tl = t => new Date(t).toLocaleString(undefined, day ? {month: "short", day: "numeric"} : {hour: "2-digit", minute: "2-digit"});
+  let s = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" style="display:block">`;
+  const tags = [{v: now, t: px(now), now: 1}], inside = lines.filter(l => l.v >= lo && l.v <= hi);
+  for (const t of niceTicks(lo, hi, 5)) s += `<line x1="0" x2="${pw}" y1="${f(y(t))}" y2="${f(y(t))}" stroke="var(--line)"/>` + (Math.abs(y(t) - y(now)) > 13 ? `<text x="${pw + 6}" y="${f(y(t) + 4)}" class="cht">${px(t)}</text>` : "");
+  [0.12, 0.5, 0.88].forEach(q => { const i = Math.floor(q * show.length); s += `<text x="${f(x(i))}" y="${H - 5}" text-anchor="middle" class="cht">${esc(tl(show[i][0]))}</text>`; });
+  s += `<path d="${wu}" stroke="var(--good)" fill="none"/><path d="${bu}" fill="var(--good)"/><path d="${wd}" stroke="var(--bad)" fill="none"/><path d="${bd}" fill="var(--bad)"/>`;
+  const many = inside.length > 7, seen = [];                // a grid has an order on every step: thin lines, names in the list below
+  for (const l of inside.sort((a, b) => b.v - a.v)) {
+    s += `<line x1="0" x2="${pw}" y1="${f(y(l.v))}" y2="${f(y(l.v))}" stroke="var(${l.c})" stroke-width="${many ? 1 : 1.5}"${l.dash ? ` stroke-dasharray="${l.dash}"` : ""}/>`;
+    if (many) continue;
+    let ty = Math.max(T + 9, y(l.v) - 4);
+    while (seen.some(q => Math.abs(q - ty) < 13)) ty += 13;
+    seen.push(ty);
+    const wd_ = l.k.length * 6.6 + 8;
+    s += `<rect x="2" y="${f(ty - 10)}" width="${f(wd_)}" height="13" rx="3" fill="var(--card)" opacity=".85"/><text x="6" y="${f(ty)}" class="chl">${esc(l.k)}</text>`;
+  }
+  s += `<line x1="0" x2="${pw}" y1="${f(y(now))}" y2="${f(y(now))}" stroke="var(--mute)" stroke-dasharray="1 3"/><rect x="${pw + 1}" y="${f(y(now) - 9)}" width="${R - 1}" height="18" rx="3" fill="var(--ink)"/><text x="${pw + 6}" y="${f(y(now) + 4)}" class="cht" style="fill:var(--bg);font-weight:600">${px(now)}</text>`;
+  const pk = CH.pick == null ? null : Math.min(CH.pick, show.length - 1), r = show[pk == null ? show.length - 1 : pk];
+  if (pk != null) s += `<line x1="${f(x(pk))}" x2="${f(x(pk))}" y1="${T}" y2="${T + ph}" stroke="var(--ink)" opacity=".6"/>`;
+  box.innerHTML = s + "</svg>";
+  $("chread").innerHTML = (pk == null ? "" : `<b style="color:var(--ink)">${esc(new Date(r[0]).toLocaleString(undefined, {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"}))}</b> `)
+    + `O ${px(r[1])} · H ${px(r[2])} · L ${px(r[3])} · C ${px(r[4])} · <span class="${pnlc(r[4] - r[1])}">${pct(r[4] / r[1] - 1, 2)}</span>`;
+  $("chlast").textContent = px(now);
+  const list = [], n_ = {};
+  for (const l of lines) { n_[l.k] = (n_[l.k] || 0) + 1; if (n_[l.k] <= 4) list.push(l); }
+  const rest = lines.length - list.length;
+  $("chlist").innerHTML = list.sort((a, b) => b.v - a.v).map(l => `<div class="kv"><span><i class="lk" style="border-top:2px ${l.dash ? "dashed" : "solid"} var(${l.c})"></i>${esc(l.k)}</span><b>${px(l.v)} <span class="sub">${pct(l.v / now - 1, 2)}</span></b></div>`).join("")
+    + (rest > 0 ? `<div class="sub">and ${rest} more orders.</div>` : "") + (lines.some(l => l.k.endsWith("*")) ? `<div class="sub">* signals only: these orders are not on ${esc(EXN())}.</div>` : "") + (CH.err ? `<div class="sub bad">${esc(CH.err)}</div>` : "");
+}
+const chartBtn = s => `<button class="chip cbtn" data-act="chart" data-sym="${esc(s)}">Chart</button>`;
+
+// ---------------------------------------------------------------- price alerts
+const alertText = a => a.kind === "price" ? `${esc(sym(a.symbol))} ${a.up ? "rises to" : "falls to"} <b>${px(a.value)}</b>`
+  : `PNL of ${a.symbol ? `${esc(sym(a.symbol))} ${esc(a.side)}` : "all positions"} ${a.up ? "rises to" : "falls to"} <b>${signed(a.value)}</b>`;
+function alertsCard(s) {
+  const al = s.palerts || [];
+  let h = `<div class="card"><h2>Price alerts</h2>`;
+  for (const a of al) {
+    const at = a.kind === "price" ? livePrice(a.symbol) : (s.positions || []).filter(p => !a.symbol || (p.symbol === a.symbol && p.side === a.side)).reduce((t, p) => t + p.upnl, 0);
+    h += `<div class="item"><div class="l"><div>${alertText(a)}</div><div class="sub">${at == null ? "" : a.kind === "price" ? `now ${px(at)} · ${(100 * Math.abs(a.value / at - 1)).toFixed(2)}% away` : `now ${signed(at)} USDT`}</div></div>
+      <div class="r ctl"><button class="small" data-act="pa-del" data-id="${esc(a.id)}">Remove</button></div></div>`;
+  }
+  if (!al.length) h += `<div class="empty">None set. You get one message on your phone when a price or a PNL is reached.</div>`;
+  return h + `<div class="row ctl"><button class="small" data-act="pa-new">Add alert</button></div></div>`;
+}
+function alertSheet() {
+  const syms = [...new Set([...(S.positions || []).map(p => p.symbol), ...(S.strategies || []).map(x => x.symbol), ...(S.top || []).map(r => r.symbol)])];
+  const opt = [...(S.positions || []).map(p => [`pnl|${p.symbol}|${p.side}`, `PNL of ${sym(p.symbol)} ${p.side} (now ${signed(p.upnl)} USDT)`]),
+               ...((S.positions || []).length > 1 ? [["pnl||", `PNL of all positions (now ${signed(S.upnl || 0)} USDT)`]] : []),
+               ...syms.map(s => [`price|${s}|`, `Price of ${sym(s)}${livePrice(s) ? ` (now ${px(livePrice(s))})` : ""}`]), ["other||", "Price of another pair"]];
+  openSheet(`<h3>Add alert</h3><p>One message when it is reached, up or down, whichever way it is from now. It places no order.</p>
+    <label class="f">Watch<select id="pa_what">${opt.map(([v, t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join("")}</select></label>
+    <label class="f" id="pa_ol" hidden>Coin<input type="text" id="pa_other" placeholder="DOGE" autocapitalize="characters" autocomplete="off" spellcheck="false"></label>
+    <label class="f"><span id="pa_lab"></span><input type="text" inputmode="text" id="pa_val" autocomplete="off"></label>${acts("Add")}`, () => {
+      const [kind, s, side] = $("pa_what").value.split("|"), v = Number($("pa_val").value.replace(/[, +]/g, ""));
+      const other = $("pa_other").value.trim().toUpperCase().replace(/[/:-]/g, "").replace(/USDT(USDT)?$/, "");
+      if ($("pa_val").value.trim() === "" || !isFinite(v)) return toast("Type a number.", true);
+      if (kind === "other" && !other) return toast("Type the coin.", true);
+      cmd("palert_add", kind === "pnl" ? {kind, symbol: s, side, value: v} : {kind: "price", symbol: kind === "other" ? `${other}/USDT:USDT` : s, value: v});
+    });
+  const sync = () => { const k = $("pa_what").value.split("|")[0]; $("pa_ol").hidden = k !== "other"; $("pa_lab").textContent = k === "pnl" ? "PNL in USDT (for example 100 or -50)" : "Price"; };
+  $("pa_what").addEventListener("change", sync);
+  sync();
+}
+
 // ---------------------------------------------------------------- settings finder
 let FI = null, fiTimer = 0;
 const setLine = f => (f.fixed_pct ? `TP ${+(100 * f.tp_pct).toFixed(3)}% · DCA step ${+(100 * f.dca_pct).toFixed(3)}%` : `TP ${f.vol_target} units · DCA step ${f.vol_step} units`)
@@ -1374,6 +1531,11 @@ const ACTIONS = {
   close: d => confirmSheet("Close this position?", `${sym(d.symbol)} ${d.side} is closed at market price.`, "Close", () => cmd("close", {symbol: d.symbol, side: d.side}), true),
   "s-edit": d => editStrategy(strat(d.id)),
   bt: async d => { backtestSheet(strat(d.id)); try { const r = await (await fetch("api/backtest", {cache: "no-store", credentials: "same-origin"})).json(); if (r.id === d.id && (r.running || r.result || r.error)) backtestPoll(d.id); } catch (e) { /* nothing yet */ } },
+  chart: d => chartOpen(d.sym),
+  "ch-tf": d => chartOpen(CH.symbol, d.tf),
+  "ch-alert": () => { const v = $("ch_alert").value, s = CH.symbol; if (v === "") return toast("Type a price first.", true); cmd("palert_add", {kind: "price", symbol: s, value: Number(v)}); },
+  "pa-new": () => alertSheet(),
+  "pa-del": d => cmd("palert_del", {id: d.id}),
   fi: d => { finderSheet(strat(d.id)); finderPoll(d.id); },
   "fi-run": async d => {
     const r = await post("api/finder", {id: d.id, days: +d.days});

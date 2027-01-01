@@ -1,1 +1,1 @@
-v2.37: Signal scorecard (History > Signals): every signal is followed for 24 hours and scored per coin and side. Find settings on each signal strategy: tries hundreds of settings on past candles and checks the best ones on days it has not seen.
+v2.38: The TP moves about a second after a DCA fill (before: up to 30 s). Signals are read 2 to 3 s after a candle closes. Chart with your entry, TP and DCA levels. Price and PNL alerts on your phone.

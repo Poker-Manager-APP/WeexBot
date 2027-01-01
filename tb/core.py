@@ -370,6 +370,7 @@ def meta():
     fields["grid_exit"].update(choices=list(GRID_EXITS), labels={"pause": "Pause until it comes back", "close": "Close and start a new range", "keep": "Keep everything as it is"})
     return {"kinds": KIND_INFO, "common": COMMON_FIELDS, "fields": fields}
 TOP_N, TOP_EVERY = 10, 600      # the top-volume list: how many coins, and how often it is refreshed (seconds)
+SETTLE = 2.0                    # seconds after a candle closes before it is read: WEEX needs a moment to list it
 ORDERS_EVERY = 15               # seconds between reads of the open orders shown in the app
 TOL = 1.05            # caps act only once a limit is exceeded by 5%
 MIN_ORDER_USDT = 10.0
@@ -651,6 +652,7 @@ class Bot:
         self.control = bool(cfg["dashboard"].get("password"))
         self.st = self._load()
         self.status, self._q = {}, queue.Queue()
+        self.poke, self.nudge = threading.Event(), False      # wakes the program's loop: a command came in, or (nudge) a position changed on the exchange
         self.on_signal = None                                 # set by the program: each signal goes to the scorecard (tb/score.py)
         self._slow = {}                                       # the 15-minute and hourly signals, kept until one of their candles closes
         self.top, self._top_at, self._top_try = [], 0.0, -1e18    # top coins by 24-hour volume on this exchange
@@ -681,7 +683,7 @@ class Bot:
             st["trades"] = sorted(old, key=lambda q: q["t1"])
         for k, v in {"settings": S, "hwm": base, "banked": [], "banked_total_usdt": 0.0, "cooldown_until": 0.0, "bank_job": None,
                      "events": [], "latch": {}, "pending": {}, "strat": {}, "changes": [], "started": self.clock(),
-                     "paper": None, "secret": secrets.token_hex(32), "hand": {}, "hand_wait": {}, "watch": {}, "exits": {}, "mlad": {}}.items():
+                     "paper": None, "secret": secrets.token_hex(32), "hand": {}, "hand_wait": {}, "watch": {}, "exits": {}, "mlad": {}, "palerts": []}.items():
             st.setdefault(k, v)
         return st
 
@@ -715,6 +717,91 @@ class Bot:
                 self.notify(kind, msg)
             except Exception:
                 pass
+
+    # ------------------------------------------------------------ price alerts: "tell me when"
+    def _c_palert_add(self, a):
+        """args: {"kind": "price", "symbol", "value"} or {"kind": "pnl", "symbol" ("" = all positions), "side", "value"}. Sent once, then gone."""
+        kind, sym = a.get("kind"), str(a.get("symbol") or "")
+        try:
+            v = float(a.get("value"))
+        except (TypeError, ValueError):
+            raise ValueError("type a number")
+        if not math.isfinite(v) or kind not in ("price", "pnl"):
+            raise ValueError("type a number")
+        al = self.st.setdefault("palerts", [])
+        if len(al) >= 30:
+            raise ValueError("there are 30 alerts already: remove one first")
+        row = {"id": secrets.token_hex(4), "kind": kind, "symbol": sym, "value": v, "t": self.clock()}
+        if kind == "price":
+            if v <= 0:
+                raise ValueError("the price must be above 0")
+            if not self.ex.has_symbol(sym):
+                raise ValueError(f"{self.exn} has no {_pair(sym) or 'such'} futures pair")
+            at = self.ex.last_price(sym)
+            if v == at:
+                raise ValueError(f"{_pair(sym)} is at {at:,.6g} right now")
+            row["up"] = v > at
+            what = f"{_pair(sym)} {'rises to' if row['up'] else 'falls to'} {v:,.6g} (now {at:,.6g})"
+        else:
+            row["side"] = str(a.get("side") or "")
+            at = self._palert_pnl(row, self.ex.snapshot())
+            if at is None:
+                raise ValueError("no position is open there" if sym else "no position is open")
+            row["up"] = v > at
+            what = f"{self._palert_name(row)} {'rises to' if row['up'] else 'falls to'} {v:+,.2f} USDT (now {at:+,.2f})"
+        if any(x["kind"] == kind and x["symbol"] == sym and x["value"] == v and x.get("side") == row.get("side") for x in al):
+            raise ValueError("that alert is set already")
+        al.append(row)
+        return f"You will get a message when {what}" + ("" if self.notify else ". Phone alerts are off: set them up in Settings, or it only shows in the log")
+
+    def _c_palert_del(self, a):
+        al = self.st.setdefault("palerts", [])
+        row = next((x for x in al if x["id"] == a.get("id")), None)
+        if not row:
+            raise ValueError("that alert is gone already")
+        al.remove(row)
+        return "alert removed"
+
+    @staticmethod
+    def _palert_name(a):
+        return f"the PNL of your {_pair(a['symbol'])} {a['side']}" if a["symbol"] else "the PNL of all your positions"
+
+    @staticmethod
+    def _palert_pnl(a, snap):
+        mine = [p for p in snap.positions if not a["symbol"] or (p.symbol == a["symbol"] and p.side == a["side"])]
+        return sum(p.upnl for p in mine) if mine else None
+
+    def _palert_check(self, snap, now):
+        """Sends the alerts whose price or PNL was reached since the last check, each once. It reads; it places nothing."""
+        al, was, self._pa_at = self.st.get("palerts") or [], getattr(self, "_pa_at", now), now
+        for a in list(al):
+            if a["kind"] == "price":
+                sym = a["symbol"]
+                try:
+                    at = self.ex.last_price(sym)
+                except Exception:
+                    continue
+                f = getattr(self.ex, "price_since", None)         # the lowest and highest live price between two checks
+                lo, hi = (f(sym, max(was, a["t"])) if f else None) or (at, at)
+                lo, hi = min(lo, at), max(hi, at)
+                if (hi if a["up"] else -lo) < (a["value"] if a["up"] else -a["value"]):
+                    continue
+                al.remove(a)
+                self.log("alert", f"{_pair(sym)} {'rose to' if a['up'] else 'fell to'} {a['value']:,.6g}. Price now: {at:,.6g}.", alert=True,
+                         actions=[("Open long", f"order={sym}&side=long"), ("Open short", f"order={sym}&side=short"), ("Open the app", "")])
+            else:
+                at = self._palert_pnl(a, snap)
+                if at is None:                                    # the position is closed: nothing left to measure
+                    a["gone"] = a.get("gone") or now
+                    if now - a["gone"] > 120:
+                        al.remove(a)
+                        self.log("alert", f"The alert on {self._palert_name(a)} was removed: the position is closed.")
+                    continue
+                a.pop("gone", None)
+                if at >= a["value"] if a["up"] else at <= a["value"]:
+                    al.remove(a)
+                    self.log("alert", f"{self._palert_name(a)[0].upper() + self._palert_name(a)[1:]} {'rose' if a['up'] else 'fell'} to {at:+,.2f} USDT (your alert: {a['value']:+,.2f}).",
+                             alert=True, actions=[("Open the app", "")])
 
     def _daily(self, snap, now):
         """The daily P&L report, sent to the phone once a day at the time set in Settings (alerts.daily_report, "HH:MM" on
@@ -816,6 +903,7 @@ class Bot:
             self._lap("signals")
             self._orders_refresh(snap, now)
             self._lap("orders")
+            self._palert_check(snap, now)
             self._daily(snap, now)
             self._publish(snap, now)
             self.save()
@@ -831,6 +919,7 @@ class Bot:
                 self.log("error", f"{self.exn} holds {_pair(sym)} as separated positions (isolated margin, separated mode): every fill is its own "
                                   f"position there, so the TP order and other close orders for the whole size are refused. In the {self.exn} app set "
                                   f"{_pair(sym)} to isolated margin, combined mode. The bot already asks for combined when it sets up a pair.", alert=True)
+        self._palert_check(snap, now)
         self._daily(snap, now)
         try:
             self._hand_gone(snap, now)                          # before any strategy looks at the pair
@@ -1069,9 +1158,19 @@ class Bot:
             ss["target"] = 0
             self._score(s, ss, now)
 
+    def _due(self, s, ss, now, every, snap=None):
+        """Is it time for this strategy to look again? Every `every` seconds, and besides that at once when a 5-minute candle has
+        closed since the last look (signals come from closed candles) or its position on the exchange has changed (a fill)."""
+        mark = None if snap is None else sorted([p.side, round(p.contracts, 8)] for p in snap.positions if p.symbol == s["symbol"])
+        changed = mark is not None and mark != ss.get("posmark", mark)
+        if mark is not None:
+            ss["posmark"] = mark
+        return (not ss["ready"] or changed or now - ss["checked"] >= every or int((now - SETTLE) // 300) > int((ss["checked"] - SETTLE) // 300)
+                or bool(ss.pop("again", None)))
+
     def _signal(self, s, ss, now):
         """Refreshes ss['target'] when due. Returns False while the strategy has no usable data yet."""
-        if ss["ready"] and now - ss["checked"] < s["refresh_seconds"]:
+        if not self._due(s, ss, now, s["refresh_seconds"]):
             return True
         ss["checked"] = now
         if s["kind"] == "drop_reversal":
@@ -1410,7 +1509,8 @@ class Bot:
         rows = [("Trend, 5 min", strat.ema_trend([x[1] for x in m5], 9, 21, False))] + kept[1]
         unit = kept[2]
         fresh = now * 1000 - (q[-1][0] + 900_000) < 20 * 60_000 and now * 1000 - (m5[-1][0] + 300_000) < 10 * 60_000
-        return {"rows": rows, "up": sum(v > 0 for _, v in rows), "down": sum(v < 0 for _, v in rows), "unit": unit, "fresh": fresh,
+        late = m5[-1][0] + 300_000 < int(now // 300) * 300_000 and now % 300 < 30
+        return {"rows": rows, "up": sum(v > 0 for _, v in rows), "down": sum(v < 0 for _, v in rows), "unit": unit, "fresh": fresh, "late": late,
                 "lo": kept[3], "hi": kept[4]}
 
     def _entry(self, s, sym, fs, px):
@@ -1720,8 +1820,8 @@ class Bot:
         target order and the next re-entry (or every re-entry, per `dca_one`) rest on the exchange as limit orders; the target follows the average price.
         A watch-only ladder keeps the same books at the prices the bot saw, so it is scored the same way. True = order sent."""
         st, sym, ss = self.st, s["symbol"], self._ss(s)
-        if ss["ready"] and now - ss["checked"] < min(max(s["refresh_seconds"], 0), 30):
-            return False
+        if not self._due(s, ss, now, 0 if (ss.get("lad") or {}).get("live") else min(max(s["refresh_seconds"], 0), 30), snap):
+            return False                                          # a trade with orders out is looked at on every check
         ss["checked"] = now
         px = self.ex.last_price(sym)
         ss["last_close"] = px
@@ -1733,6 +1833,8 @@ class Bot:
 
         if lad is None:                                           # ---- waiting for the signals to agree
             fs = self._fast(sym, now)
+            if fs and fs.get("late"):
+                ss["again"] = True                                # the candle that just closed is not on the exchange's list yet: look again at the next check
             if fs is None:
                 if self._once(f"candles:{s['id']}", 6 * 3600):
                     self.log("strategy", f"{s['name']}: too few candles for {sym} yet. Waiting.")
@@ -1820,7 +1922,7 @@ class Bot:
         side = "long" if d > 0 else "short"
         ss["target"], ss["ready"] = d, True
         mine = [p for p in snap.positions if p.symbol == sym and p.side == side]
-        if lad["live"] and waiting:
+        if lad["live"] and waiting and not mine:                  # just sent and not on the exchange's list yet; once it is, its TP goes out at once
             return False
         beyond_tp = d * (px - lad["tp"])                          # > 0: price is past the target
         beyond_liq = -d * (px - lad["liq"]) if L > 1 else -1.0    # > 0: price is past the liquidation price
@@ -2546,6 +2648,7 @@ class Bot:
         box = {"done": threading.Event(), "late": False,
                "result": {"ok": True, "queued": True, "msg": "Sent. The bot is busy and will apply it in a few seconds."}}
         self._q.put((name, args or {}, box))
+        self.poke.set()
         if not box["done"].wait(wait):
             box["late"] = True
         return box["result"]
@@ -2607,11 +2710,15 @@ class Bot:
         SIG_GAP later; the other side at once. Nothing is placed. With send=False (Advisor off) the signal only goes on the
         scorecard: no message, and nothing on the strategy's card changes."""
         sym, ss = s["symbol"], self._ss(s)
-        if now - ss.get("adv_t", -1e18) < 30:
+        was = ss.get("adv_t", -1e18)
+        if now - was < 30 and int((now - SETTLE) // 300) <= int((was - SETTLE) // 300):       # every 30 seconds, and right after a 5-minute candle closes
             return
         ss["adv_t"] = now
         fs = self._fast(sym, now)
         if not fs:
+            return
+        if fs.get("late"):
+            ss.pop("adv_t")                                       # the new candle is not there yet: look again at the next check
             return
         rows = fs["rows"]
         if send:
@@ -3812,7 +3919,7 @@ class Bot:
             "bank_job": st["bank_job"], "banked_total": st["banked_total_usdt"], "banked": st["banked"][-20:],
             "bank_to": self._dest(), "lock_hours": S["lock_hours"],
             "changes": [{"id": c["id"], "at": c["at"], "change": c["change"]} for c in st["changes"]],
-            "events": st["events"][-60:],
+            "events": st["events"][-60:], "palerts": [dict(a) for a in st.get("palerts") or []],
             "market": self.market.status() if self.market else None,
             "board": list(getattr(self, "board", {}).values()),
             "top": self._top_rows(snap), "top_at": self._top_at or None,

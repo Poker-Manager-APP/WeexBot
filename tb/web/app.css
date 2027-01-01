@@ -122,3 +122,10 @@ nav button.on{border-top-color:var(--bar)}
 #sheetbox p.lead{color:var(--ink)}
 .nowrap{white-space:nowrap}
 .sigrow{padding:9px 0;border-top:1px solid var(--line)}.sigrow>div{display:flex;justify-content:space-between;gap:10px}.sigrow .t{font-weight:600}
+
+/* v2.38: price chart */
+.cht{font-size:11px;fill:var(--mute);font-variant-numeric:tabular-nums}.chl{font-size:11px;fill:var(--ink)}
+#chart{touch-action:pan-y;margin-top:4px;cursor:crosshair}
+.lk{display:inline-block;width:16px;margin-right:8px;vertical-align:middle}
+button.cbtn{min-height:26px;padding:1px 9px!important;background:transparent;color:var(--ink)}
+.unit button{margin-top:4px}

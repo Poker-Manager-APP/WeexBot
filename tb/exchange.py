@@ -33,6 +33,7 @@ EXCHANGES lists the exchange the app runs on (WEEX). WEEX cannot move money out 
 (CAN_BANK = False): at the goal or the floor the bot closes positions, pauses and tells you instead.
 """
 from dataclasses import dataclass, asdict
+import collections
 import math
 import threading
 import time
@@ -247,6 +248,10 @@ class WeexExchange:
 
     def price_range(self, symbol, since):
         return _Quotes.range(self.x, symbol, since)
+
+    def price_since(self, symbol, t):
+        """(lowest, highest) live price since time t, when the live prices are on."""
+        return self._quotes().feed.since(symbol, t) if self._quotes().feed else None
 
     def peek_price(self, symbol):
         """The last price already in hand for this market, without asking the exchange. None when there is none yet."""
@@ -643,6 +648,10 @@ class PaperExchange:
         f = getattr(self.feed, "price_range", None)
         return f(symbol, since) if f else None
 
+    def price_since(self, symbol, t):
+        f = getattr(self.feed, "price_since", None)
+        return f(symbol, t) if f else None
+
     def peek_price(self, symbol):
         f = getattr(self.feed, "peek_price", None)
         return f(symbol) if f else self.feed.last_price(symbol)
@@ -875,6 +884,15 @@ class LiveFeed:
     def price_range(self, symbol, since):
         return _Quotes.range(self.x, symbol, since)
 
+    def price_since(self, symbol, t):
+        """(lowest, highest) live price since time t, when the live prices are on."""
+        return self._quotes().feed.since(symbol, t) if self._quotes().feed else None
+
+    def candles(self, symbol, timeframe, limit=200):
+        """The latest candles for the chart, [t, open, high, low, close, volume], the one still open included."""
+        rows = sorted(self.x.fetch_ohlcv(symbol, timeframe, None, limit), key=lambda r: r[0])
+        return [[int(r[0])] + [float(v or 0) for v in r[1:6]] for r in rows][-limit:]
+
     def peek_price(self, symbol):
         """The last price already in hand for this market, without asking the exchange. None when there is none yet."""
         return self._quotes().peek(symbol)
@@ -923,6 +941,7 @@ class PriceFeed:
             client.enableRateLimit = False                        # one request every 2 seconds: paced right here
         self.x = client
         self.tick, self.at, self.viewed = {}, 0.0, -1e18
+        self.ticks = collections.deque(maxlen=40)                # the last minute or two of reads, for what the price did between two checks
         self.fails, self.err, self.used = 0, None, None
         self.stop = threading.Event()
 
@@ -966,6 +985,7 @@ class PriceFeed:
         if not tick:
             raise ValueError("no prices in the exchange's answer")
         self.tick, self.at = tick, self.clock()
+        self.ticks.append((self.at, tick))
         self.used = None
         for k, v in dict(getattr(self.x, "last_response_headers", None) or {}).items():
             if str(k).lower() == "x-used-weight-10s":
@@ -977,9 +997,59 @@ class PriceFeed:
     def age(self):
         return self.clock() - self.at
 
+    def since(self, symbol, t):
+        """(lowest, highest) price read since time t, or None."""
+        v = [x[symbol] for at, x in list(self.ticks) if at > t and symbol in x]
+        return (min(v), max(v)) if v else None
+
     def price(self, symbol):
         """The last price, or None when the newest read is too old to go by (the caller then asks the exchange itself)."""
         return self.tick.get(symbol) if self.age() <= self.FRESH else None
+
+
+class FillWatch:
+    """Notices a fill about a second after it happens: while an order could fill, it reads the open positions (a light
+    request) every second, on its own thread and its own connection, and wakes the bot when one has changed. It only reads. The bot's
+    regular check still looks at everything; without this it would notice the fill there."""
+    EVERY, REST, BUSY = 1.0, 2.0, 400
+
+    def __init__(self, connect, could_fill, wake, clock=time.time):
+        """`connect()` gives the client to read with, `could_fill()` says whether there is anything to watch, `wake()` is called on a change."""
+        self.connect, self.could_fill, self.wake, self.clock = connect, could_fill, wake, clock
+        self.x, self.last, self.fails, self.err, self.stop, self.seen = None, None, 0, None, threading.Event(), 0
+
+    def start(self):
+        threading.Thread(target=self._loop, daemon=True).start()
+        return self
+
+    def _loop(self):
+        while not self.stop.is_set():
+            self.stop.wait(self.once())
+
+    def once(self):
+        """One look. Returns how many seconds to wait before the next."""
+        t0 = self.clock()
+        try:
+            if not self.could_fill():
+                self.last = None                              # the next look starts afresh
+                return self.REST
+            if self.x is None:
+                self.x = self.connect()
+            now = sorted((p["symbol"], p.get("side") or "", float(p.get("contracts") or 0)) for p in self.x.fetch_positions() if float(p.get("contracts") or 0) > 0)
+            self.fails, self.err = 0, None
+        except Exception as e:
+            self.fails, self.last = self.fails + 1, None
+            self.err = f"{type(e).__name__}: {str(e)[:160]}"
+            limited = type(e).__name__ in ("RateLimitExceeded", "DDoSProtection")
+            return max(15.0 if limited else 0.0, min(60.0, 2.0 ** self.fails))
+        was, self.last = self.last, now
+        if was is not None and was != now:
+            self.seen += 1
+            self.wake()
+        for k, v in dict(getattr(self.x, "last_response_headers", None) or {}).items():
+            if str(k).lower() == "x-used-weight-10s" and str(v).isdigit() and int(v) >= self.BUSY:
+                return 10.0                                   # most of WEEX's allowance is used: leave the rest to the bot
+        return max(0.3, self.EVERY - (self.clock() - t0))
 
 
 def feed_ids(markets):
