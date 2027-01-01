@@ -865,6 +865,9 @@ def _history(x, symbol, timeframe, since_ms, until_ms, progress=None):
     dur = int(x.parse_timeframe(timeframe) * 1000)
     out, t = [], int(since_ms)
     while t < until_ms:
+        gate = getattr(x, "gate", None)                       # past candles are never urgent: they wait while the bot needs WEEX's allowance
+        if gate:
+            gate()
         rows = x.fetch_ohlcv(symbol, timeframe, t, 100)
         rows = sorted((r for r in rows if t <= r[0] < until_ms), key=lambda r: r[0])
         if rows:
@@ -974,7 +977,7 @@ class PriceFeed:
             limited = type(e).__name__ in ("RateLimitExceeded", "DDoSProtection")
             return max(self.LIMIT_WAIT if limited else 0.0, min(60.0, 2.0 ** self.fails))
         if self.used is not None and self.used >= self.BUSY:
-            return 10.0
+            return 5.0                                        # slower, but still fresh enough for the bot: on older prices it would ask for its own, which costs more
         every = self.FAST if self.clock() - self.viewed < self.VIEWED else self.SLOW
         return max(0.5, every - (self.clock() - t0))
 

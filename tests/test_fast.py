@@ -256,6 +256,36 @@ for bad in ((BTC, "2m"), ("../x", "15m"), ("NOPE/USDT:USDT", "15m")):
         check(f"refused: {bad}", False)
     except ValueError:
         check(f"refused: {bad}", True)
+
+
+class Used:                                            # the live prices, reporting how much of WEEX's allowance is used
+    def __init__(self, used, age=1.0):
+        self.seq, self._age = list(used), age
+
+    def age(self):
+        return self._age
+
+    @property
+    def used(self):
+        return self.seq.pop(0) if len(self.seq) > 1 else self.seq[0]
+
+
+naps = []
+app.price_feed = Used([420, 420, 180])
+app._make_room(naps.append)
+check("past candles wait while the allowance is mostly used", len(naps) == 2, str(naps))
+naps.clear()
+app.price_feed = Used([180])
+app._make_room(naps.append)
+check("and not otherwise", not naps)
+app.price_feed = Used([450])
+app._make_room(naps.append)
+check("never for longer than 20 seconds a page", len(naps) == 20)
+app.price_feed = Used([450], age=60)
+naps.clear()
+app._make_room(naps.append)
+check("an old figure holds nothing up", not naps)
+app.price_feed = None
 app.quit.set()
 
 print("ALL PASS" if ok else "SOME FAILED")

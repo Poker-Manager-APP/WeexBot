@@ -1,1 +1,1 @@
-v2.39: The bot can run on a cloud server (guide in the repository, folder cloud), and Settings has a Move button that carries everything over except keys and password. Nothing changes on your PC if you do not use it.
+v2.40: Live prices and the bot's checks keep their pace while the scorecard catches up or a backtest or Find settings is running.

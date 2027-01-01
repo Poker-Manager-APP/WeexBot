@@ -377,7 +377,18 @@ class App:
                 self._bt_feed = LiveFeed(lend_markets(mine, _weex_client())) if mine is not None and self._paper_feed is LiveFeed else self._paper_feed()
                 if hasattr(getattr(self._bt_feed, "x", None), "rateLimit"):
                     self._bt_feed.x.rateLimit = PACE_BACKTEST         # and a smaller share of what WEEX allows
+                    self._bt_feed.x.gate = self._make_room
             return self._bt_feed
+
+    PAST_MAX = 300                                                    # requests for past candles wait above this much of WEEX's 500 per 10 seconds
+
+    def _make_room(self, sleep=time.sleep):
+        """Called before each page of past candles: waits (20 seconds at most) while the allowance is mostly used."""
+        for _ in range(20):
+            f = self.price_feed
+            if self.quit.is_set() or not f or f.age() > 15 or (f.used or 0) < self.PAST_MAX:
+                return
+            sleep(1.0)
 
     def _client(self):
         """The running bot's own connection, or None."""

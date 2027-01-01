@@ -43,7 +43,7 @@ t[0] += 7
 check("a price older than 6 seconds is not used", f.price(BTC) is None)
 x.last_response_headers = {"X-Used-Weight-10s": "430"}
 inner, x.fetch = x.fetch, lambda *a, **k: (inner(*a, **k), setattr(x, "last_response_headers", {"X-Used-Weight-10s": "430"}))[0]
-check("most of WEEX's allowance is used up: it waits for it to come back", f.once() == 10.0 and f.used == 430)
+check("most of WEEX's allowance is used up: it waits for it to come back", f.once() == 5.0 and f.used == 430)
 x.fetch = inner
 x.last_response_headers = {}
 keep = RESP[T24]
