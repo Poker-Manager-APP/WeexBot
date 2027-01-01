@@ -125,6 +125,19 @@ async function call(path, body) {
   return ok;
 }
 
+const PAGE = document.documentElement.dataset.page || "";
+function freshen() {                              // the bot was updated and now serves a newer page than this one: reload, once, but not in the
+  if (!PAGE || !S.page || S.page === PAGE) return false;                            // middle of an order form or while something is typed
+  if (!$("sheet").hidden || busy || /^(INPUT|SELECT|TEXTAREA)$/.test((document.activeElement || {}).tagName || "")) return false;
+  try {
+    if (sessionStorage.getItem("fresh") === S.page) return false;                    // reloaded for this one already
+    sessionStorage.setItem("fresh", S.page);
+    sessionStorage.setItem("back", tab);
+  } catch (e) { return false; }
+  location.reload();
+  return true;
+}
+
 let polling = false, fullAt = 0;
 async function poll() {                           // every 2 seconds: the small live answer, and everything only when the bot has finished a check
   if (polling || document.hidden) return;
@@ -136,6 +149,8 @@ async function poll() {                           // every 2 seconds: the small 
     try { r = await fetch("api/live", {cache: "no-store", credentials: "same-origin"}); } catch (e) { return age("no connection", true); }
     if (!r.ok) { if (due) await tick(); return; }
     const L = await r.json();
+    S.page = L.page;
+    if (freshen()) return;
     if (!L.time || L.time !== S.time || !L.positions || L.positions.length !== S.positions.length || !!L.fail !== !!S.fail) return await tick();
     for (const k of ["upnl", "equity", "account_leverage", "prices", "price_age"]) if (L[k] !== undefined) S[k] = L[k];
     for (const [mine, now] of [[S.positions, L.positions], [S.top || [], L.top || []]])
@@ -154,6 +169,7 @@ async function tick() {
   if (!r.ok) return age("no connection", true);
   S = await r.json();
   loginShown = false;
+  if (freshen()) return;
   if (!META) {
     const m = await fetch("api/meta", {cache: "no-store", credentials: "same-origin"}).catch(() => null);
     if (m && m.ok) META = await m.json();
@@ -1223,7 +1239,7 @@ const ACTIONS = {
     try { const r = await fetch("api/update", {cache: "no-store", credentials: "same-origin"}); UPD = await r.json(); } catch (e) { UPD = {error: "no connection to the bot"}; }
     toast(UPD.error ? UPD.error : UPD.newer ? `v${UPD.latest} is available.` : "You have the latest version.", !!UPD.error); render();
   },
-  "u-install": () => openSheet(`<h3>Install v${esc(UPD.latest)}?</h3><p>The bot downloads the new version, checks it against its checksum, closes and starts again with it. That takes about half a minute; orders already on ${esc(EXN())} stay there and can fill meanwhile. Reload this page after that.</p>
+  "u-install": () => openSheet(`<h3>Install v${esc(UPD.latest)}?</h3><p>The bot downloads the new version, checks it against its checksum, closes and starts again with it. That takes about half a minute; orders already on ${esc(EXN())} stay there and can fill meanwhile. This page reloads itself when the bot is back.</p>
       <label class="f">Your app password<input type="password" id="kp" autocomplete="current-password"></label>${acts("Install")}`,
       () => call("api/update", {password: $("kp").value})),
   "u-repo": () => openSheet(`<h3>Update source</h3><p>The GitHub repository the new versions come from, written as owner/name. Only change this to a repository you control: whatever it publishes runs on this computer.</p>
@@ -1348,6 +1364,11 @@ document.addEventListener("keydown", e => {
   if (e.key !== "Enter" || e.target.tagName !== "INPUT") return;
   if (e.target.id === "pw") login(); else if (e.target.id === "np1" || e.target.id === "np2") setup(); else if (okFn) okFn();
 });
+try {                                             // back from the reload after an update: on the same tab
+  const back = sessionStorage.getItem("back");
+  sessionStorage.removeItem("back");
+  if (back && PANES[back]) { tab = back; toast("The app was updated."); }
+} catch (e) { /* no storage: start on the first tab */ }
 tick();
 setInterval(poll, 2000);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) { fullAt = 0; if (S) S.time = 0; poll(); } });     // back on the screen: everything at once

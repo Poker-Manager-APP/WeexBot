@@ -284,6 +284,13 @@ check("installing needs the password again", req("/api/update", {}, cookie)[0] =
 check("installing is not accepted over plain http", req("/api/update", {"password": PW}, cookie, headers=WIFI)[0] == 403 and app.installs == 0)
 check("installing is not accepted from another website", req("/api/update", {"password": PW}, cookie, headers={"Origin": "https://evil.example"})[0] == 403 and app.installs == 0)
 # ---- backtest and the address the alert buttons open
+from tb import dashboard as dash  # noqa: E402
+c, body, _ = req("/")
+page = (body if isinstance(body, str) else body.decode())
+c2, body2, _ = req("/api/status", cookie=cookie)
+check("the page carries the fingerprint of its files, and the status the same one, so a page from before an update can tell",
+      c == 200 and f'data-page="{dash.PAGE}"' in page and len(dash.PAGE) == 12 and J(body2)["page"] == dash.PAGE, page[:80])
+check("the fingerprint says nothing about the version to someone who is not signed in", "2." not in dash.PAGE and "version" not in page.lower())
 check("a backtest needs a session", req("/api/backtest")[0] == 401 and req("/api/backtest", {"id": "a", "days": 7})[0] == 401 and not app.bt)
 c, body, _ = req("/api/backtest", {"id": "s1", "days": 14}, cookie)
 check("with one it starts, no password needed (it places nothing)", c == 200 and app.bt == [("s1", 14)] and J(req("/api/backtest", cookie=cookie)[1])["result"]["days"] == 7.0)

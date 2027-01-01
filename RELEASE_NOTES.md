@@ -1,1 +1,1 @@
-v2.35: Prices, PNL, ROI and equity on the screen update every 2 seconds. The bot's own checks are much shorter (a 4-second wait before each price request is gone), so it reacts to TP hits, DCA fills and signals sooner. Position cards show Last price, and PNL is counted from it. Settings > Program shows how long the last check took.
+v2.36: The app reloads itself after an update and stays on the same tab; it waits while a form is open. Reload the page by hand one last time after installing this version.

@@ -41,6 +41,19 @@ BANK_KEYS = {"destination", "coin", "network", "address"}
 FORWARDED = ("X-Forwarded-For", "X-Forwarded-Proto", "X-Forwarded-Host", "X-Real-Ip", "Forwarded", "Cf-Connecting-Ip", "Cf-Ray")
 MAX_BODY = 64 * 1024
 CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+
+
+def _page_tag():
+    """A short fingerprint of the page's own files. It is written into the page and sent with the status: when the two differ,
+    the page on the screen is from before an update, and it reloads itself."""
+    h = hashlib.sha256()
+    for name in ("app.html", "app.js", "app.css"):
+        with open(os.path.join(WEB, name), "rb") as f:
+            h.update(f.read())
+    return h.hexdigest()[:12]
+
+
+PAGE = _page_tag()
 NOT_HERE = "For this, open the app on the computer that runs the bot, or through its https address. It is not accepted over plain http."
 
 
@@ -161,7 +174,8 @@ def make_handler(app, auth):
             if path in STATIC:
                 name, ctype = STATIC[path]
                 with open(os.path.join(WEB, name), "rb") as f:
-                    return self._send(200, f.read(), ctype)
+                    body = f.read()
+                return self._send(200, body.replace(b'data-page=""', f'data-page="{PAGE}"'.encode(), 1) if path == "/" else body, ctype)
             if path not in ("/api/status", "/api/live", "/api/meta", "/api/keys", "/api/app", "/api/report", "/review", "/api/update", "/api/backtest"):
                 return self._json(404, {"error": "not found"})
             if path in ("/api/report", "/review") and self._local():   # the review page: read-only, no keys in it, and without a password
@@ -173,7 +187,7 @@ def make_handler(app, auth):
                     and re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", host) and hasattr(app, "learn_url")):
                 app.learn_url("https://" + host)                  # where the buttons on phone alerts should open the app
             if path == "/api/live":                               # every 2 seconds while the app is open: prices, PNL and equity now
-                return self._json(200, app.live() if hasattr(app, "live") else {"time": None})
+                return self._json(200, {**(app.live() if hasattr(app, "live") else {"time": None}), "page": PAGE})
             if path == "/api/meta":
                 return self._json(200, core.meta())
             if path in ("/api/report", "/review"):                # elsewhere the review page needs the same sign-in as everything else
@@ -193,7 +207,7 @@ def make_handler(app, auth):
             if path == "/api/keys":
                 return self._json(200, {"keys": vault.describe(), "encrypted": vault.sealer.protected, "can_edit": self._private(), "mode": app.mode,
                                         **app.exchange_info()})
-            self._json(200, app.status())
+            self._json(200, {**app.status(), "page": PAGE})
 
         def _drain(self, n, cap=2 * 1024 * 1024, seconds=3.0):
             """Reads and throws away a request body the app is about to refuse. Without this the connection is closed with the body
