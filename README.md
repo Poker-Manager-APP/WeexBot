@@ -1,4 +1,4 @@
-# Trading bot v2.40 (WEEX)
+# Trading bot v2.41 (WEEX)
 
 A trading bot that runs on your own computer and a control app you open on your phone or desktop.
 
@@ -11,6 +11,7 @@ A trading bot that runs on your own computer and a control app you open on your 
 - **Top 10 coins by volume** with an On/Off button each, and fast (5-minute) settings on every signal strategy. See section 4.
 - **Signal ladder** (new in v2.6): enters long or short when the fast signals agree, with the TP and the next DCA order resting on the exchange as limit orders, sized by each coin's volatility. See section 4.
 - **Review page** (new in v2.6): one read-only address with everything the bot has done, for a second pair of eyes. See section 8b.
+- **New in v2.41**: Advisor respects each strategy's **Range filter**: no message for a long near the top or a short near the bottom of the 24 h range. If the signals still agree once the price is back inside the range, the message comes then. The scorecard follows the held-back signals apart, so it shows whether the filter helps.
 - **New in v2.40**: past candles (the scorecard catching up, backtests, Find settings) wait while most of WEEX's request allowance is in use, so live prices and the bot's checks keep their pace.
 - **New in v2.39**: **the bot on a cloud server** (guide: [cloud/README.md](cloud/README.md)): one line installs it on a small Ubuntu server, where it starts by itself, starts again if it stops, and updates with the same button. **Move** (Settings): one file carries strategies, settings, open trades, history and the scorecard to another computer, without keys or password. Downloading it turns the bot here off, and it arrives switched off, so two bots never run one account. Connections share one list of pairs (less memory).
 - **New in v2.38**: **Faster reactions.** While an order could fill, the bot reads your open positions every second and checks at once when one changes, so after a DCA fill the TP moves about a second later (before: up to 30 seconds), and the TP of a new trade goes out as soon as the position shows on WEEX (before: about 20 seconds). Signals are read 2 to 3 seconds after each 5-minute candle closes (before: up to a minute). Buttons act at once. **Chart** on every position, strategy and pair in the top 10: 5m to 1D candles with your entry, TP, DCA, SL, liquidation price and alerts drawn in; touch it to read a candle. **Price alerts** on the Futures tab: one message when a price or the PNL of a position (or of all positions) is reached. They also work with Advisor on or the bot off.

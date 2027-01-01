@@ -2708,7 +2708,9 @@ class Bot:
         """Advisor: read the strategy's seven fast signals and send a message each time they come to agree on a side
         (long or short, whatever the strategy trades). The same side again only after the agreement broke and at least
         SIG_GAP later; the other side at once. Nothing is placed. With send=False (Advisor off) the signal only goes on the
-        scorecard: no message, and nothing on the strategy's card changes."""
+        scorecard: no message, and nothing on the strategy's card changes. A signal the strategy's range filter holds back is not
+        sent either (it is, later, if the signals still agree once the price is back inside the range); the scorecard follows it
+        apart from the others, so it shows whether the filter helps."""
         sym, ss = s["symbol"], self._ss(s)
         was = ss.get("adv_t", -1e18)
         if now - was < 30 and int((now - SETTLE) // 300) <= int((was - SETTLE) // 300):       # every 30 seconds, and right after a 5-minute candle closes
@@ -2735,7 +2737,15 @@ class Bot:
         else:
             need = int(s["fast_agree"])
             d = 1 if fs["up"] >= need else (-1 if fs["down"] >= need else 0)
+        held = self._range_ok(s, ss if send else {}, fs, px, d) != d
         sa = ss.setdefault("salert" if send else "strack", {"on": 0, "dir": 0, "t": -1e18})
+        back = ss.setdefault("sheld", {"on": 0, "dir": 0, "t": -1e18})
+        if held:
+            if sa["on"] == d:
+                return                                            # the same agreement gave its signal before the price got here
+            sa["on"], sa, send = 0, back, False                   # once the price is back inside the range with the signals still agreeing, it is a signal
+        elif back["on"] != d:
+            back["on"] = 0
         was, sa["on"] = sa["on"], d
         if d == 0 or d == was or (d == sa["dir"] and now - sa["t"] < self.SIG_GAP):
             return
@@ -2751,7 +2761,7 @@ class Bot:
         votes = sum(1 for _, v in rows if v and (v > 0) == (d > 0))
         if self.on_signal:                                        # the scorecard follows it from here
             try:
-                self.on_signal(t=now, symbol=sym, d=d, px=px, name=s["name"], kind=s["kind"], votes=votes, of=len(rows), at=round(at, 4), sent=send)
+                self.on_signal(t=now, symbol=sym, d=d, px=px, name=s["name"], kind=s["kind"], votes=votes, of=len(rows), at=round(at, 4), sent=send, held=bool(held))
             except Exception:
                 pass
         if not send:

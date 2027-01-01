@@ -616,8 +616,8 @@ class App:
 
     def _score(self, bot, mode):
         """Signals go to the scorecard from here on, and the ones still in the bot's log are scored as well."""
-        bot.on_signal = lambda t, symbol, d, px, name, kind, votes, of, at, sent: self.scorer.add(
-            score.new(t, symbol, d, px, name, kind, votes, of, at, mode, sent))
+        bot.on_signal = lambda t, symbol, d, px, name, kind, votes, of, at, sent, held=False: self.scorer.add(
+            {**score.new(t, symbol, d, px, name, kind, votes, of, at, mode, sent), **({"held": True} if held else {})})
         pairs = {core._pair(s["symbol"]): s["symbol"] for s in bot.S["strategies"]}
         for ev in bot.st["events"]:
             try:

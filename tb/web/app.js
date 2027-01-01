@@ -625,6 +625,7 @@ function strategyCards(s) {
       if (l && x.max_loss_pct > 0) info += `<br>Max loss per trade: closes at market if the loss after fees reaches ${(100 * x.max_loss_pct).toFixed(0)}% of its margin budget.`;
       if (x.flip_on && (l || fs)) info += `<br>Reverses when the signals turn and the trade is more than ${n(x.flip_min_usdt)} USDT in profit after fees.`
         + (x.flip ? ` Signals now point ${word(x.flip.dir)} (${x.flip.votes}/7). No reversal yet: ${esc(x.flip.why || "")}.` : "");
+      if (S.advisor && x.rangef) info += " You get no message for it.";
       if (S.advisor) info += `<br>Advisor · last message: ` + (x.salert && x.salert.dir ? `<b>${x.salert.dir > 0 ? "LONG" : "SHORT"}</b> at ${px(x.salert.px)}, ${tm(x.salert.t)}` : "none yet");
       if (x.block && !S.advisor) info += `<br><span class="bad"><b>Not trading.</b> ${esc(x.block)}</span>`;
     } else if (x.kind === "ai") {
@@ -1325,13 +1326,14 @@ function scoreView() {
     <div class="r"><b class="${r.clear ? (r.right > r.wrong ? "good" : "bad") : ""}">${ofp(r.right, dec(r))}</b><div class="sub">${r.right} of ${dec(r)}</div></div></div>`;
   const chip = x => `<span class="${x > 0 ? "good" : "bad"}">${x > 0 ? "Long" : "Short"}</span>`;
   h += `<h4 class="grp">By coin · right way first</h4>` + d.coins.map(r => row(`${esc(sym(r.sym))} ${chip(r.dir)}`, r)).join("");
+  if (d.held) h += `<h4 class="grp">Held back by the range filter</h4>` + row("Not sent to you, not traded", d.held) + `<div class="sub">Under 50%: the filter is keeping losing signals away from you. Over 50%: it is costing you good ones.</div>`;
   const ZN = {top: "near the top", middle: "mid-range", bottom: "near the bottom"};
   h += `<h4 class="grp">By place in the 24 h range</h4>` + d.zones.map(r => row(`${chip(r.dir)} ${ZN[r.zone]}`, r)).join("");
   h += `<h4 class="grp">Latest signals</h4>`;
   for (const g of c.recent.slice(0, scoreAll ? 40 : 10)) {
     const u = g.up[lv], w = g.dn[lv], ok = u != null && (w == null || u < w), no = w != null && !ok;
     const res = ok ? `<span class="good">+${lv}% after ${mins(u)}</span>` : no ? `<span class="bad">-${lv}% after ${mins(w)}</span>${u != null ? `, then +${lv}% after ${mins(u)}` : ""}` : g.done ? `neither way in 24 h` : `following${g.last == null ? "" : `: ${g.last >= 0 ? "+" : ""}${g.last.toFixed(2)}%`}`;
-    h += `<div class="sigrow"><div><span class="t">${esc(sym(g.sym))} ${chip(g.dir)} <span class="sub">${px(g.px)}</span></span><span class="sub">${tm(g.t)}</span></div>
+    h += `<div class="sigrow"><div><span class="t">${esc(sym(g.sym))} ${chip(g.dir)} <span class="sub">${px(g.px)}${g.held ? " · held back" : ""}</span></span><span class="sub">${tm(g.t)}</span></div>
       <div class="sub"><span>${res}</span><span class="nowrap">best +${g.best.toFixed(1)}% · worst -${g.worst.toFixed(1)}%</span></div></div>`;
   }
   if (c.recent.length > 10 && !scoreAll) h += `<div class="row"><button class="small" data-act="sc-all">Show the last ${c.recent.length}</button></div>`;

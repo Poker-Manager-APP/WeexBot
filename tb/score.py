@@ -77,8 +77,10 @@ def zone(g):
     return None if g["at"] is None else "top" if g["at"] >= 0.8 else "bottom" if g["at"] <= 0.2 else "middle"
 
 
-def card(sigs, recent=40):
-    """What the app shows: totals, per coin and side, and by where the price was in its 24 h range, at every distance."""
+def card(every, recent=40):
+    """What the app shows: totals, per coin and side, and by where the price was in its 24 h range, at every distance. Signals
+    the range filter held back are counted apart."""
+    sigs, held = [g for g in every if not g.get("held")], [g for g in every if g.get("held")]
     out = {"levels": [f"{x:g}" for x in LEVELS], "n": len(sigs), "open": sum(1 for g in sigs if not g["done"]), "since": min((g["t"] for g in sigs), default=None), "by": {}}
     coins, zones = {}, {}
     for g in sigs:
@@ -87,11 +89,11 @@ def card(sigs, recent=40):
         if z:
             zones.setdefault((z, g["dir"]), []).append(g)
     for k in out["levels"]:
-        out["by"][k] = {"all": _row(sigs, k), "long": _row([g for g in sigs if g["dir"] > 0], k), "short": _row([g for g in sigs if g["dir"] < 0], k),
+        out["by"][k] = {"held": _row(held, k) if held else None, "all": _row(sigs, k), "long": _row([g for g in sigs if g["dir"] > 0], k), "short": _row([g for g in sigs if g["dir"] < 0], k),
                         "coins": [{"sym": s, "dir": d, **_row(v, k)} for (s, d), v in sorted(coins.items(), key=lambda x: (-len(x[1]), x[0]))],
                         "zones": [{"zone": z, "dir": d, **_row(zones[(z, d)], k)} for z in ("top", "middle", "bottom") for d in (1, -1) if (z, d) in zones]}
-    out["recent"] = [{k: g[k] for k in ("t", "sym", "dir", "px", "votes", "of", "at", "best", "worst", "last", "up", "dn", "dd", "done", "sent")}
-                     for g in sorted(sigs, key=lambda g: -g["t"])[:recent]]
+    out["recent"] = [{**{k: g[k] for k in ("t", "sym", "dir", "px", "votes", "of", "at", "best", "worst", "last", "up", "dn", "dd", "done", "sent")}, "held": bool(g.get("held"))}
+                     for g in sorted(every, key=lambda g: -g["t"])[:recent]]
     return out
 
 

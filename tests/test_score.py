@@ -160,5 +160,52 @@ check("a small price and a thousands separator are read right", score.parse({"ki
                       lambda q: q)["px"] == 88123.4)
 check("other log lines are not signals", score.parse({"kind": "strategy", "t": 1, "msg": line["msg"]}, lambda q: q) is None and score.parse({"kind": "signal", "t": 1, "msg": "hello"}, lambda q: q) is None)
 
+# ---- 5. the range filter in Advisor: held back, not sent, scored apart
+got.clear()
+sent.clear()
+bot.S["strategies"][0]["range_filter"] = 0.2
+ss = bot._ss(bot.S["strategies"][0])
+for k in ("salert", "strack", "sheld", "adv_t"):
+    ss.pop(k, None)
+clk["t"] += 3600
+
+
+def sigs():
+    return [x for x in sent if x[0] == "signal"]
+
+
+bot.step()
+check("a long at the top of the range: no message, but scored as held back", len(got) == 1 and got[0]["held"] is True and got[0]["sent"] is False and not sigs(), str((got, sent)))
+check("the card says why", bot.status["strategies"][0]["rangef"]["dir"] == 1)
+clk["t"] += 60
+bot.step()
+check("held back once, not at every check", len(got) == 1)
+bot.ex.feed.px = 92.0                                  # the signals still agree, and the price is back inside its range
+clk["t"] += 60
+bot.step()
+check("back inside the range with the signals still agreeing: now it is sent", len(got) == 2 and got[1]["held"] is False and got[1]["sent"] is True and len(sigs()) == 1, str(got))
+check("and the note on the card is gone", bot.status["strategies"][0]["rangef"] is None)
+bot.ex.feed.px = 100.0
+clk["t"] += 3600
+bot.step()
+bot.ex.feed.px = 92.0
+clk["t"] += 3600
+bot.step()
+check("the same agreement wandering in and out of the range is not sent or counted again", len(got) == 2 and len(sigs()) == 1, str(got))
+clk["slope"] = -0.001
+bot.ex.feed.px = 100.0
+clk["t"] += 3600
+bot.step()
+check("a short at the bottom is held back as well", got[-1]["d"] == -1 and got[-1]["held"] is True and len(sigs()) == 1, str(got[-1]))
+bot.S["strategies"][0]["range_filter"] = 0.0
+clk["slope"] = 0.001
+clk["t"] += 3600
+bot.step()
+check("filter off: a long at the top is sent as before", got[-1]["d"] == 1 and got[-1]["held"] is False and len(sigs()) == 2, str(got[-1]))
+both = score.card([g, {**json.loads(json.dumps(s)), "held": True}])
+check("the scorecard counts held-back signals apart", both["n"] == 1 and both["by"]["1"]["all"]["n"] == 1 and both["by"]["1"]["held"]["n"] == 1 and both["by"]["1"]["held"]["wrong"] == 1
+      and sum(x["held"] for x in both["recent"]) == 1)
+check("without any, there is no such line", score.card([g])["by"]["1"]["held"] is None)
+
 print("ALL PASS" if ok else "SOME FAILED")
 sys.exit(0 if ok else 1)
