@@ -121,7 +121,7 @@ if [ "$ASK" = 1 ] && ! systemctl is-active --quiet cloudflared; then
   echo "In Cloudflare: Zero Trust > Networks > Tunnels > Create a tunnel > Cloudflared. Copy the install command it shows and"
   echo "paste it here (nothing shows while you paste), or press Enter to do this later."
   IFS= read -rs line </dev/tty || line=""
-  token=$(printf '%s' "$line" | grep -oE 'eyJ[A-Za-z0-9_=-]{40,}' | head -n 1 || true)
+  token=$(printf '%s' "$line" | grep -oE 'eyJ[A-Za-z0-9_=+/-]{40,}' | head -n 1 || true)
   if [ -n "$token" ]; then
     install -d -m 755 /usr/share/keyrings
     curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg -o /usr/share/keyrings/cloudflare-main.gpg
