@@ -30,7 +30,9 @@ jobs:
           nohup python3 tests/fake_release_linux.py fake 8790 > /dev/null 2>&1 &
           sleep 2
           sudo WEEXBOT_ASK=0 WEEXBOT_UPDATE_API=http://127.0.0.1:8790 WEEXBOT_PROBE=http://127.0.0.1:8790/time bash cloud/install.sh
+          set -x
           systemctl is-active weexbot && systemctl is-enabled weexbot
+          sudo ls -la /var/lib/weexbot
           test "$(stat -c %U:%a /var/lib/weexbot)" = weexbot:700
           test "$(sudo stat -c %U:%a /var/lib/weexbot/vault.bin)" = weexbot:600
           test "$(ps -o user= -p "$(systemctl show -p MainPID --value weexbot)")" = weexbot
