@@ -15,6 +15,7 @@ How it is protected
 """
 import hashlib
 import hmac
+import gzip
 import json
 import sys
 import socket
@@ -104,7 +105,10 @@ def make_handler(app, auth):
             self.wfile.write(body)
 
         def _json(self, code, obj, extra=()):
-            self._send(code, json.dumps(obj).encode(), "application/json", extra)
+            body = json.dumps(obj).encode()
+            if len(body) > 2000 and "gzip" in (self.headers.get("Accept-Encoding") or "").lower():     # the status is about 80 KB, 12 KB packed
+                body, extra = gzip.compress(body, 5), tuple(extra) + (("Content-Encoding", "gzip"), ("Vary", "Accept-Encoding"))
+            self._send(code, body, "application/json", extra)
 
         def _token(self):
             for part in (self.headers.get("Cookie") or "").split(";"):
@@ -158,7 +162,7 @@ def make_handler(app, auth):
                 name, ctype = STATIC[path]
                 with open(os.path.join(WEB, name), "rb") as f:
                     return self._send(200, f.read(), ctype)
-            if path not in ("/api/status", "/api/meta", "/api/keys", "/api/app", "/api/report", "/review", "/api/update", "/api/backtest"):
+            if path not in ("/api/status", "/api/live", "/api/meta", "/api/keys", "/api/app", "/api/report", "/review", "/api/update", "/api/backtest"):
                 return self._json(404, {"error": "not found"})
             if path in ("/api/report", "/review") and self._local():   # the review page: read-only, no keys in it, and without a password
                 return self._json(200, app.report() if hasattr(app, "report") else app.status())   # only for a browser on the bot's own computer
@@ -168,6 +172,8 @@ def make_handler(app, auth):
             if (path == "/api/status" and not self._local() and (self.headers.get("X-Forwarded-Proto") or "").lower() == "https"
                     and re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", host) and hasattr(app, "learn_url")):
                 app.learn_url("https://" + host)                  # where the buttons on phone alerts should open the app
+            if path == "/api/live":                               # every 2 seconds while the app is open: prices, PNL and equity now
+                return self._json(200, app.live() if hasattr(app, "live") else {"time": None})
             if path == "/api/meta":
                 return self._json(200, core.meta())
             if path in ("/api/report", "/review"):                # elsewhere the review page needs the same sign-in as everything else

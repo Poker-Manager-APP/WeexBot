@@ -1,1 +1,1 @@
-v2.34: One buy per 15-minute candle, on by default: after the first entry or a DCA fill, the next DCA order waits for the next 15-minute candle (and buys at the price then if the price is already past it). Switch it off per strategy under Edit.
+v2.35: Prices, PNL, ROI and equity on the screen update every 2 seconds. The bot's own checks are much shorter (a 4-second wait before each price request is gone), so it reacts to TP hits, DCA fills and signals sooner. Position cards show Last price, and PNL is counted from it. Settings > Program shows how long the last check took.

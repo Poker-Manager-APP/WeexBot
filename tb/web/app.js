@@ -65,7 +65,7 @@ const PROGRAM = {
   maker: {label: "Maker fee", type: "pct", hint: "What it charges on a limit order that waits in the order book."},
   slippage: {label: "Slippage", type: "pct", hint: "The small price difference a market order usually loses. Used for the bot's profit figures only."},
   funding_per_day: {label: "Funding rate per day", type: "pct", hint: "Used in the strategy statistics only."},
-  poll_seconds: {label: "Check the market every", type: "num", unit: "seconds", hint: "How often the bot looks at prices, positions and orders. 5 to 600."},
+  poll_seconds: {label: "Check the market every", type: "num", unit: "seconds", hint: "How often the bot checks positions, orders and signals and acts on them. 5 to 600. Prices and PNL on the screen do not wait for this: they update every 2 seconds."},
   session_hours: {label: "Stay signed in for", type: "num", unit: "hours", hint: "After this the app asks for the password again."},
   heartbeat_url: {label: "Outside monitor address (optional)", type: "text", hint: "A ping address from a service such as healthchecks.io. It alerts you if the bot itself stops."},
   ntfy_topic: {label: "Alert name", type: "text", hint: "12 or more letters and digits. It works like a password: anyone who knows it can read your alerts."},
@@ -125,7 +125,27 @@ async function call(path, body) {
   return ok;
 }
 
+let polling = false, fullAt = 0;
+async function poll() {                           // every 2 seconds: the small live answer, and everything only when the bot has finished a check
+  if (polling || document.hidden) return;
+  polling = true;
+  try {
+    const due = Date.now() - fullAt >= 5000;
+    if (!S || S.starting || loginShown || !S.positions) { if (due || (S && S.starting)) await tick(); return; }
+    let r = null;
+    try { r = await fetch("api/live", {cache: "no-store", credentials: "same-origin"}); } catch (e) { return age("no connection", true); }
+    if (!r.ok) { if (due) await tick(); return; }
+    const L = await r.json();
+    if (!L.time || L.time !== S.time || !L.positions || L.positions.length !== S.positions.length || !!L.fail !== !!S.fail) return await tick();
+    for (const k of ["upnl", "equity", "account_leverage", "prices", "price_age"]) if (L[k] !== undefined) S[k] = L[k];
+    for (const [mine, now] of [[S.positions, L.positions], [S.top || [], L.top || []]])
+      for (const x of now) { const o = mine.find(y => y.symbol === x.symbol && y.side === (x.side === undefined ? y.side : x.side)); if (o) Object.assign(o, x); }
+    render();
+  } finally { polling = false; }
+}
+
 async function tick() {
+  fullAt = Date.now();
   let r;
   try {
     r = await fetch("api/status" + (key ? "?key=" + encodeURIComponent(key) : ""), {cache: "no-store", credentials: "same-origin"});
@@ -400,7 +420,7 @@ function ordersSheet(symbol, side) {
   if (!p) return;
   const o = p.orders || [];
   let h = `<h3>${esc(sym(symbol))} · Open orders</h3>
-    <p>${cap1(p.side)}${p.leverage ? " " + levx(p) : ""} · Size ${n(p.notional, 0)} USDT · Entry price ${px(p.entry)} · Mark price ${px(p.mark)} · Unrealized PNL <span class="${pnlc(p.upnl)}">${signed(p.upnl)} USDT</span></p>`;
+    <p>${cap1(p.side)}${p.leverage ? " " + levx(p) : ""} · Size ${n(p.notional, 0)} USDT · Entry price ${px(p.entry)} · Last price ${px(p.mark)} · Unrealized PNL <span class="${pnlc(p.upnl)}">${signed(p.upnl)} USDT</span></p>`;
   if (S.orders_at == null) h += `<div class="empty">${ordersNote(S)}</div>`;
   else if (!o.length) h += `<div class="empty">No open orders.</div>`;
   h += o.map(x => orderRow(x, p)).join("");
@@ -422,7 +442,7 @@ function posCard(p, s) {                         // a position, with the fields 
     <div class="pgrid two"><div><div class="k">Unrealized PNL (USDT)</div><div class="v2 ${pnlc(p.upnl)}">${signed(p.upnl)}</div></div>
       <div class="ra"><div class="k">ROI</div><div class="v2 ${pnlc(p.upnl)}">${roi == null ? "-" : pct(roi, 2)}</div></div></div>
     <div class="pgrid">${cell("Size (USDT)", n(p.notional, 0))}${cell("Margin (USDT)", n(p.margin))}${cell("Est. liq. price", p.liq ? px(p.liq) : "--", "ra")}
-      ${cell("Entry price", px(p.entry))}${cell("Mark price", px(p.mark))}${cell("TP / SL", (tp ? px(oAt(tp)) : "--") + " / " + (sl ? px(oAt(sl)) : "--"), "ra")}</div>
+      ${cell("Entry price", px(p.entry))}${cell("Last price", px(p.mark))}${cell("TP / SL", (tp ? px(oAt(tp)) : "--") + " / " + (sl ? px(oAt(sl)) : "--"), "ra")}</div>
     ${extra ? `<div class="sub" style="margin-top:8px">${extra}</div>` : ""}
     <div class="pbtns ctl"><button class="small" data-act="of-open" data-sym="${esc(p.symbol)}" data-side="${esc(p.side)}">Add</button>
       <button class="small" data-act="of-open" data-sym="${esc(p.symbol)}" data-side="${p.side === "long" ? "short" : "long"}">Close</button>
@@ -517,7 +537,7 @@ function coinsPanel(s) {
     const held = r.side ? `${cap1(r.side)} ${n(r.notional, 0)} USDT` : "";
     const state = r.on ? `<span class="good">Auto On</span> · ${esc(r.rule)} · ${held || "no position"}`
                        : "Auto Off" + (r.side ? ` · ${held}${manual(r) ? " (manual)" : " still open"}` : "");
-    h += `<div class="item"><div class="l"><div class="t">${r.outside ? "" : (i + 1) + ". "}${esc(sym(r.symbol))} <span class="sub">${r.outside ? (r.volume == null && !r.on ? "position still open" : "no longer in the top 10") : vol(r.volume) + (r.change == null ? "" : ` · <span class="${pnlc(r.change)}">${pct(r.change, 1)}</span>`)}</span></div>
+    h += `<div class="item"><div class="l"><div class="t">${r.outside ? "" : (i + 1) + ". "}${esc(sym(r.symbol))}${r.last ? ` ${px(r.last)}` : ""} <span class="sub">${r.outside ? (r.volume == null && !r.on ? "position still open" : "no longer in the top 10") : vol(r.volume) + (r.change == null ? "" : ` · <span class="${pnlc(r.change)}">${pct(r.change, 1)}</span>`)}</span></div>
       <div class="sub">${state}</div>
       <div class="row ctl tradebtns">${r.side
         ? `<button class="small" data-act="of-open" data-sym="${esc(r.symbol)}" data-side="${esc(r.side)}">Add</button>
@@ -709,7 +729,7 @@ function programCards() {
       <button data-act="a-url"${a.can_edit_access ? "" : " disabled"}>Button address</button><button class="danger" data-act="a-off">Turn off</button>` : ""}</div></div>
   <div class="card"><h2>Fees and timing</h2>
     ${kv("Taker / maker fee", p2(f.taker) + " / " + p2(f.maker))}${kv("Slippage", p2(f.slippage))}${kv("Funding rate per day (signal stats)", p2(f.funding_per_day))}
-    ${kv("Checks the market every", a.poll_seconds + " s")}${kv("Stays signed in for", a.session_hours + " h")}${kv("Outside monitor", a.alerts.heartbeat_url ? "on" : "off")}
+    ${kv("Checks the market every", a.poll_seconds + " s")}${a.took ? kv("Last check took", a.took.s.toFixed(1) + " s") : ""}${a.prices ? kv("Live prices", a.prices.err ? `<span class="bad">${esc(a.prices.err)}</span>` : a.prices.age < 10 ? "on, every " + a.prices.every + " s" : Math.round(a.prices.age) + " s old") : ""}${kv("Stays signed in for", a.session_hours + " h")}${kv("Outside monitor", a.alerts.heartbeat_url ? "on" : "off")}
     <div class="row"><button data-act="p-edit">Edit</button></div></div>
   <div class="card"><h2>Who can open the app</h2>
     <div class="sub">${a.home_network ? "This computer and devices on your home network (plain http)." : "This computer only."} Away from home it is reached through the secure tunnel. Address on this computer: http://localhost:${a.port}/</div>
@@ -860,7 +880,7 @@ function orderSheet(symbol, side) {
   const quick = `<div class="quick">${[25, 50, 75, 100].map(q => `<button class="small" data-act="of-pct" data-q="${q}">${q}%</button>`).join("")}</div>`;
   let h;
   if (close) {
-    h = head + `<p>Close ${OF.side} · Size ${n(pos.notional, 0)} USDT · Entry price ${px(pos.entry)} · Mark price ${px(pos.mark)} · Unrealized PNL <span class="${pnlc(pos.upnl)}">${signed(pos.upnl)} USDT</span></p>
+    h = head + `<p>Close ${OF.side} · Size ${n(pos.notional, 0)} USDT · Entry price ${px(pos.entry)} · Last price ${px(pos.mark)} · Unrealized PNL <span class="${pnlc(pos.upnl)}">${signed(pos.upnl)} USDT</span></p>
       ${ladder ? `<p>${esc(pos.owner)} is running on this pair. A limit close is your own order: the bot leaves it on ${esc(EXN())} when it moves its TP and DCA orders. After a partial close it carries on with the smaller position and keeps its own TP order.</p>` : ""}${tabs}
       <label class="f" data-of="limit" hidden>Price (USDT)${numIn("of_price", last)}</label>
       <label class="f">Amount (USDT)${numIn("of_amount", +pos.notional.toFixed(2))}</label>${quick}`;
@@ -980,7 +1000,7 @@ function planSheet(symbol, side) {
   const row = (a, b, c, d) => `<div class="item"><div class="l"><div class="t">${a}</div><div class="sub">${b}</div></div><div class="r"><div><b>${c}</b></div><div class="sub">${d}</div></div></div>`;
   let h = `<div class="ohead"><h3>Add DCA and TP orders?</h3><span class="tag${live ? " live" : ""}">${esc(MODES[S.mode] || S.mode)}</span></div>
     <p><b>${esc(sym(symbol))}</b> · <span class="${long ? "good" : "bad"}">${cap1(side)}</span>${p.leverage ? " " + levx(p) : ""} · Size ${n(p.notional, 0)} USDT · Entry price ${px(p.entry)}</p>
-    <p class="sub">The orders ${esc(pl.from)} would place: TP ${(100 * pl.tpf).toFixed(2)}% from the entry price, DCA orders ${(100 * pl.stepf).toFixed(2)}% apart${pl.anchor === "mark" ? ", counted from the mark price because the position is behind its entry price" : ""}.</p>`;
+    <p class="sub">The orders ${esc(pl.from)} would place: TP ${(100 * pl.tpf).toFixed(2)}% from the entry price, DCA orders ${(100 * pl.stepf).toFixed(2)}% apart${pl.anchor === "mark" ? ", counted from the last price because the position is behind its entry price" : ""}.</p>`;
   h += row(`TP · <span class="${long ? "bad" : "good"}">Close ${side}</span>`, "Limit · entire position", px(pl.tp), dist(pl.tp, p.mark));
   pl.dca.forEach((x, i) => { h += row(`DCA order ${i + 1} · <span class="${long ? "good" : "bad"}">Open ${side}</span>`, `Limit · ${n(x.usdt, 0)} USDT`, px(x.price), dist(x.price, p.mark)); });
   if (n1 > 1 && pl.one) h += `<p class="sub">One at a time: only DCA order 1 is placed now. Each next one is placed when the one before it fills, so the rest do not hold your available balance.</p>`;
@@ -1001,9 +1021,34 @@ function maybePlan() {
 
 const PANES = {overview, strategies, market, rules, log};
 
+const doing = x => x.nodeType === 1 && x.dataset.act ? JSON.stringify(x.dataset) : "";
+function morph(a, b) {                            // makes a's content the same as b's by changing only what differs, so a tap or a scroll in
+  const A = [...a.childNodes], B = [...b.childNodes];        // progress is not lost when the prices move
+  for (let i = 0; i < Math.max(A.length, B.length); i++) {
+    const x = A[i], y = B[i];
+    if (!y) x.remove();
+    else if (!x) a.appendChild(y);
+    else if (x.nodeType !== y.nodeType || x.nodeName !== y.nodeName || doing(x) !== doing(y)) a.replaceChild(y, x);      // a button that now does something else is a new button
+    else if (x.nodeType !== 1) { if (x.nodeValue !== y.nodeValue) x.nodeValue = y.nodeValue; }
+    else {
+      for (const t of [...x.attributes]) if (!y.hasAttribute(t.name)) x.removeAttribute(t.name);
+      for (const t of [...y.attributes]) if (x.getAttribute(t.name) !== t.value) x.setAttribute(t.name, t.value);
+      morph(x, y);
+    }
+  }
+}
+let drawn = "";
+function draw(html) {
+  const m = $("main");
+  if (drawn !== tab || !m.firstChild) { drawn = tab; m.innerHTML = html; return; }
+  const t = document.createElement("template");
+  t.innerHTML = html;
+  morph(m, t.content);
+}
+
 function render() {
-  const a = Date.now() / 1000 - S.time;
-  age(a < 120 ? "connected" : "last update " + Math.round(a / 60) + " min ago", a >= 120);
+  const a = Date.now() / 1000 - S.time, pa = S.price_age;
+  age(a >= 120 ? "last update " + Math.round(a / 60) + " min ago" : pa === undefined ? "connected" : pa > 15 ? "prices " + Math.round(pa) + " s old" : "live", a >= 120);
   $("mode").textContent = (MODES[S.mode] || S.mode) + (S.off ? " · OFF" : S.advisor ? " · ADVISOR" : "");
   $("mode").className = "tag" + (S.mode === "live" ? " live" : "");
   showEx();
@@ -1018,8 +1063,8 @@ function render() {
     : S.advisor ? `<div class="card offc"><h2>Advisor is on</h2>The bot reads the signals and sends you a message each time a strategy's signals agree on long or short.
     It places, moves and cancels no orders. ${guards()} are not acting. Positions stay open, and orders already on the exchange can still fill.
     <div class="row ctl"><button class="pri" data-act="adv-off">Turn Advisor off</button></div></div>` : "";
-  $("main").innerHTML = off + (f ? `<div class="card note"><b>The bot's last ${f.n} checks failed.</b> ${esc(f.msg)}
-    <div class="sub" style="margin-top:6px">What you see below is from the last check that worked. Positions and orders are not being watched until this clears. It keeps trying by itself.</div></div>` : "") + PANES[tab](S);
+  draw(off + (f ? `<div class="card note"><b>The bot's last ${f.n} checks failed.</b> ${esc(f.msg)}
+    <div class="sub" style="margin-top:6px">What you see below is from the last check that worked. Positions and orders are not being watched until this clears. It keeps trying by itself.</div></div>` : "") + PANES[tab](S));
 }
 
 // ---------------------------------------------------------------- actions
@@ -1304,4 +1349,5 @@ document.addEventListener("keydown", e => {
   if (e.target.id === "pw") login(); else if (e.target.id === "np1" || e.target.id === "np2") setup(); else if (okFn) okFn();
 });
 tick();
-setInterval(tick, 5000);
+setInterval(poll, 2000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) { fullAt = 0; if (S) S.time = 0; poll(); } });     // back on the screen: everything at once

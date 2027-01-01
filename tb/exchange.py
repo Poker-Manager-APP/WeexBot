@@ -34,6 +34,7 @@ EXCHANGES lists the exchange the app runs on (WEEX). WEEX cannot move money out 
 """
 from dataclasses import dataclass, asdict
 import math
+import threading
 import time
 
 
@@ -108,10 +109,17 @@ def _ipv4_only():
         pass
 
 
+# WEEX allows 500 weight per 10 seconds from one address. CCXT waits rateLimit milliseconds x a request's cost before sending
+# it, and its costs for futures are 5 x WEEX's weight. At CCXT's own 20 ms that is a fifth of what WEEX allows, and the
+# all-pairs ticker (weight 40, cost 200) makes the bot stand still for 4 seconds every time. Shares of the 500 used here:
+#   the bot's own connection, at most 200 (10 ms) + the live prices, 200 (one read of 40 every 2 s) + a backtest, at most 100 (20 ms)
+PACE, PACE_BACKTEST = 10, 20
+
+
 def _weex_client(api_key="", secret="", passphrase=""):
     import ccxt
     _ipv4_only()
-    cfg = {"enableRateLimit": True, "options": {"defaultType": "swap"}}
+    cfg = {"enableRateLimit": True, "rateLimit": PACE, "options": {"defaultType": "swap"}}
     if api_key:
         cfg.update(apiKey=api_key, secret=secret, password=passphrase)
     return ccxt.weex(cfg)
@@ -128,6 +136,7 @@ class WeexExchange:
         self.x = client if client is not None else _weex_client(api_key, secret, passphrase)
         self.read_only = read_only
         self.wallet_includes_upnl = wallet_includes_upnl
+        self._one_read = {False: {"ok": False, "retry": 0.0}, True: {"ok": False, "retry": 0.0}}      # see _orders_of
 
     def load(self):
         self.x.load_markets()
@@ -241,7 +250,7 @@ class WeexExchange:
 
     def peek_price(self, symbol):
         """The last price already in hand for this market, without asking the exchange. None when there is none yet."""
-        return self._quotes().tick.get(symbol)
+        return self._quotes().peek(symbol)
 
     def history(self, symbol, timeframe, since_ms, until_ms, progress=None):
         return _history(self.x, symbol, timeframe, since_ms, until_ms, progress)
@@ -364,14 +373,45 @@ class WeexExchange:
 
     def open_orders(self, symbols):
         """The orders resting on WEEX for these markets (read-only): the regular ones, and the stop orders, which WEEX lists apart."""
+        symbols = list(symbols)
+        return self._orders_of(symbols, False) + self._orders_of(symbols, True)
+
+    def _orders_of(self, symbols, algo):
+        """One of the two lists. With several markets one request reads every market's orders at once instead of one request per
+        market, but only once that list has been seen to hold exactly the orders the market-by-market reads gave."""
+        one = self._one_read[algo]
+        many = len(symbols) > 2
+        if many and one["ok"]:
+            rows = self._orders_all(algo)
+            if rows is not None:
+                return [r for r in rows if r["symbol"] in symbols]
+            one.update(ok=False, retry=time.time() + 600)
         rows = []
         for sym in symbols:
-            rows += _order_rows(self.x.fetch_open_orders(sym), lambda q: 1.0)
             try:
-                rows += [{**r, "algo": True} for r in _order_rows(self.x.fetch_open_orders(sym, None, None, {"trigger": True}), lambda q: 1.0)]
-            except Exception:                                 # the stop list is extra; the regular list above is what must not fail
-                pass
-        return rows
+                got = self.x.fetch_open_orders(sym, None, None, {"trigger": True}) if algo else self.x.fetch_open_orders(sym)
+            except Exception:
+                if algo:                                      # the stop list is extra; the regular list is what must not fail
+                    continue
+                raise
+            rows += _order_rows(got, lambda q: 1.0)
+        if many and rows and time.time() >= one["retry"]:
+            every = self._orders_all(algo)
+            one.update(retry=time.time() + 600, ok=every is not None and {r["id"] for r in rows} == {r["id"] for r in every if r["symbol"] in symbols})
+        return [{**r, "algo": True} for r in rows] if algo else rows
+
+    ORDERS_PAGE = 100
+
+    def _orders_all(self, algo):
+        """Every market's resting orders in one request. None when that cannot be relied on: an error, or a full page."""
+        try:
+            got = self.x.fetch_open_orders(None, None, self.ORDERS_PAGE, {"type": "swap", **({"trigger": True} if algo else {})})
+        except Exception:
+            return None
+        if len(got) >= self.ORDERS_PAGE:
+            return None
+        rows = _order_rows(got, lambda q: 1.0)
+        return [{**r, "algo": True} for r in rows] if algo else rows
 
     def set_take_profit(self, pos, price):
         """A limit close order for the whole position at `price` (Close long = SELL / LONG, Close short = BUY / SHORT), so the
@@ -837,7 +877,7 @@ class LiveFeed:
 
     def peek_price(self, symbol):
         """The last price already in hand for this market, without asking the exchange. None when there is none yet."""
-        return self._quotes().tick.get(symbol)
+        return self._quotes().peek(symbol)
 
     def history(self, symbol, timeframe, since_ms, until_ms, progress=None):
         return _history(self.x, symbol, timeframe, since_ms, until_ms, progress)
@@ -868,6 +908,85 @@ class LiveFeed:
         return _top(self.x, n)
 
 
+class PriceFeed:
+    """Every pair's last price, read in one request every 2 seconds while the app is being looked at (every 4
+    otherwise), on its own thread and its own connection: a slow check of the bot does not hold the prices up, and the bot
+    uses these prices instead of asking for its own. It slows down by itself when WEEX says most of the allowance is used, and
+    stays away for a while after a refusal."""
+    FAST, SLOW, FRESH, VIEWED = 2.0, 4.0, 6.0, 30.0
+    BUSY, LIMIT_WAIT = 400, 15.0              # weight used in the last 10 s above which it waits for the allowance; pause after "too many requests"
+
+    def __init__(self, ids, client=None, clock=time.time):
+        self.ids, self.clock = dict(ids), clock                  # {"BTCUSDT": "BTC/USDT:USDT"}
+        if client is None:
+            client = _weex_client()
+            client.enableRateLimit = False                        # one request every 2 seconds: paced right here
+        self.x = client
+        self.tick, self.at, self.viewed = {}, 0.0, -1e18
+        self.fails, self.err, self.used = 0, None, None
+        self.stop = threading.Event()
+
+    def start(self):
+        threading.Thread(target=self._loop, daemon=True).start()
+        return self
+
+    def _loop(self):
+        while not self.stop.is_set():
+            self.stop.wait(self.once())
+
+    def once(self):
+        """One read. Returns how many seconds to wait before the next."""
+        t0 = self.clock()
+        try:
+            self.read()
+            self.fails, self.err = 0, None
+        except Exception as e:
+            self.fails += 1
+            self.err = f"{type(e).__name__}: {str(e)[:160]}"
+            limited = type(e).__name__ in ("RateLimitExceeded", "DDoSProtection")
+            return max(self.LIMIT_WAIT if limited else 0.0, min(60.0, 2.0 ** self.fails))
+        if self.used is not None and self.used >= self.BUSY:
+            return 10.0
+        every = self.FAST if self.clock() - self.viewed < self.VIEWED else self.SLOW
+        return max(0.5, every - (self.clock() - t0))
+
+    def read(self):
+        rows = self.x.contractGetCapiV3MarketTicker24hr({})
+        tick = {}
+        for r in rows if isinstance(rows, list) else []:
+            sym = self.ids.get(r.get("symbol"))
+            if not sym:
+                continue
+            try:
+                last = float(r.get("lastPrice") or 0)
+            except (TypeError, ValueError):
+                continue
+            if last > 0:
+                tick[sym] = last
+        if not tick:
+            raise ValueError("no prices in the exchange's answer")
+        self.tick, self.at = tick, self.clock()
+        self.used = None
+        for k, v in dict(getattr(self.x, "last_response_headers", None) or {}).items():
+            if str(k).lower() == "x-used-weight-10s":
+                try:
+                    self.used = int(float(v))
+                except (TypeError, ValueError):
+                    pass
+
+    def age(self):
+        return self.clock() - self.at
+
+    def price(self, symbol):
+        """The last price, or None when the newest read is too old to go by (the caller then asks the exchange itself)."""
+        return self.tick.get(symbol) if self.age() <= self.FRESH else None
+
+
+def feed_ids(markets):
+    """{the exchange's own name: ours} for its USDT perpetuals. (A spot market can carry the same name, so only swaps count.)"""
+    return {m["id"]: s for s, m in (markets or {}).items() if m.get("swap") and m.get("id")}
+
+
 class _Quotes:
     """Fewer requests per check. One tickers call serves every market's last price for a few seconds, and a market's candles
     are fetched again only when a new one can have closed. Both fall back to the plain request when the short cut fails."""
@@ -875,8 +994,15 @@ class _Quotes:
 
     def __init__(self):
         self.tick, self.tick_at, self.tick_bad, self.candles = {}, 0.0, 0.0, {}
+        self.feed = None                                          # the live prices (PriceFeed), when the program runs them
+
+    def peek(self, symbol):
+        return (self.feed.price(symbol) if self.feed else None) or self.tick.get(symbol)
 
     def last(self, x, symbol):
+        live = self.feed.price(symbol) if self.feed else None     # a few seconds old at most, and no request of its own
+        if live:
+            return live
         now = time.time()
         if now - self.tick_at > self.TICK_SECONDS and now - self.tick_bad > self.TICK_RETRY:
             try:

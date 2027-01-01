@@ -23,7 +23,7 @@ import urllib.request
 
 from . import ai, core, dashboard, market
 from . import vault as vaultmod
-from .exchange import WeexExchange, PaperExchange, LiveFeed, EXCHANGES
+from .exchange import WeexExchange, PaperExchange, LiveFeed, PriceFeed, feed_ids, EXCHANGES, PACE_BACKTEST
 from . import backtest, desktop, update, __version__
 
 MODES = ("paper", "dry_run", "live")
@@ -53,7 +53,7 @@ def notifier(topic, exchange="WEEX", app_url=""):
 
 class App:
     def __init__(self, home, example_config, env=None, sealer=None, make_paper_feed=LiveFeed, start_market=market.start,
-                 make_weex=WeexExchange):
+                 make_weex=WeexExchange, make_prices=PriceFeed):
         self.home = home
         os.makedirs(home, exist_ok=True)
         self.config_path = os.path.join(home, "config.toml")
@@ -61,6 +61,7 @@ class App:
             shutil.copyfile(example_config, self.config_path)
         self.vault = vaultmod.Vault(os.path.join(home, "vault.bin"), sealer=sealer, env=env)
         self._paper_feed, self._weex, self._start_market = make_paper_feed, make_weex, start_market
+        self._make_prices, self.price_feed = make_prices, None
         self.bot, self.feed, self.cfg, self.server = None, None, None, None
         self.note, self.mode, self.fail = "starting", "paper", None
         self.restart, self.quit = threading.Event(), threading.Event()
@@ -147,7 +148,12 @@ class App:
         return {**self.exchange_info(), "alerts": dict(cfg["alerts"]), "fees": dict(cfg["fees"]), "poll_seconds": cfg["poll_seconds"],
                 "home_network": cfg["dashboard"]["host"] != "127.0.0.1", "session_hours": cfg["dashboard"]["session_hours"], "port": cfg["dashboard"]["port"],
                 "folder": self.home, "version": __version__, "update_repo": self._repo(), "can_update": update.frozen(),
+                "took": getattr(self.bot, "took", None), "prices": self._price_note(),
                 "can_boot": desktop.frozen() and sys.platform == "win32", "boot_start": self._boot(), "keep_awake": bool(self._local().get("keep_awake"))}
+
+    def _price_note(self):
+        f = self.price_feed
+        return None if not f else {"age": round(min(f.age(), 1e6), 1), "err": f.err, "used": f.used, "every": f.FAST}
 
     def _boot(self):
         try:
@@ -328,6 +334,8 @@ class App:
             sym = s["symbol"]
             if getattr(self, "_bt_feed", None) is None:
                 self._bt_feed = self._paper_feed()                    # its own connection: the bot's is left alone
+                if hasattr(getattr(self._bt_feed, "x", None), "rateLimit"):
+                    self._bt_feed.x.rateLimit = PACE_BACKTEST         # and a smaller share of what WEEX allows
             f = self._bt_feed
             now_ms = int(time.time() // 300 * 300 * 1000)
             since = now_ms - (days + backtest.WARMUP_DAYS) * 86_400_000
@@ -427,6 +435,7 @@ class App:
                                    f"Add them under Settings > API keys, or switch the mode to Demo")
             ex = self._weex(*creds, read_only=(mode == "dry_run"), wallet_includes_upnl=cfg["account"]["wallet_includes_upnl"])
             ex.load()
+        self._live_prices(ex)
         k = self.vault.key("anthropic")
         if self.feed is None:
             self.feed = self._start_market(self.vault.key("coinalyze"))
@@ -445,12 +454,43 @@ class App:
         self.cfg, self.mode, self.bot = cfg, mode, bot
         return bot
 
+    def _live_prices(self, ex):
+        """Starts the live prices (once) and lets this exchange use them. The bot works without them: it then asks for prices itself."""
+        src = ex if hasattr(ex, "_quotes") else getattr(ex, "feed", None)
+        ids = feed_ids(getattr(getattr(src, "x", None), "markets", None))
+        if not ids or not hasattr(src, "_quotes") or self._make_prices is None:
+            return
+        try:
+            if self.price_feed is None:
+                self.price_feed = self._make_prices(ids).start()
+            else:
+                self.price_feed.ids = ids
+            src._quotes().feed = self.price_feed
+        except Exception as e:
+            print(time.strftime("%H:%M:%S"), "live prices are off:", repr(e)[:200])
+
     # ---- what the control app asks for
+    def live(self):
+        """The small answer the app asks for every 2 seconds: prices, PNL and equity now, and when the bot last finished a check
+        (the app fetches the whole status again when that has changed)."""
+        bot, f = self.bot, self.price_feed
+        if f:
+            f.viewed = f.clock()
+        if not (bot and bot.status):
+            return {"time": None}
+        st = bot.status
+        v = core.live_view(st, f)
+        keep = ("symbol", "side", "mark", "notional", "upnl", "x_equity")
+        return {"time": st["time"], "fail": self.fail, **{k: v[k] for k in ("upnl", "equity", "account_leverage", "prices", "price_age") if k in v},
+                **({"positions": [{k: p.get(k) for k in keep} for p in v["positions"]], "top": [{k: r[k] for k in ("symbol", "last", "change")} for r in v["top"]]} if v else {})}
+
     def status(self):
         bot = self.bot
         if bot and bot.status:
-            fail = self.fail
-            return {**bot.status, "fail": fail} if fail else bot.status
+            st = bot.status
+            if self.price_feed:
+                self.price_feed.viewed = self.price_feed.clock()
+            return {**st, **core.live_view(st, self.price_feed), **({"fail": self.fail} if self.fail else {})}
         return {"starting": True, "note": self.note, "mode": self.mode, "control": self.vault.has_password(), "time": time.time(),
                 "exchange": EXCHANGES[self.exchange()]["name"]}
 
@@ -471,7 +511,7 @@ class App:
         for _ in range(3):                                        # the bot's own thread may be writing: try again rather than fail
             try:
                 if bot and bot.status:
-                    return {**bot.report(), "version": __version__, "note": self.note, "fail": self.fail}
+                    return {**bot.report(), "version": __version__, "note": self.note, "fail": self.fail, "price_feed": self._price_note()}
                 break
             except RuntimeError:
                 time.sleep(0.05)

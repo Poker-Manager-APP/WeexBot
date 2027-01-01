@@ -1,4 +1,4 @@
-# Trading bot v2.34 (WEEX)
+# Trading bot v2.35 (WEEX)
 
 A trading bot that runs on your own computer and a control app you open on your phone or desktop.
 
@@ -11,6 +11,7 @@ A trading bot that runs on your own computer and a control app you open on your 
 - **Top 10 coins by volume** with an On/Off button each, and fast (5-minute) settings on every signal strategy. See section 4.
 - **Signal ladder** (new in v2.6): enters long or short when the fast signals agree, with the TP and the next DCA order resting on the exchange as limit orders, sized by each coin's volatility. See section 4.
 - **Review page** (new in v2.6): one read-only address with everything the bot has done, for a second pair of eyes. See section 8b.
+- **New in v2.35**: faster. **Prices, PNL, ROI and equity on the screen update every 2 seconds**, however long the bot's own check takes: one request reads every pair's last price, next to the checks. **The checks themselves are much shorter**: the library the bot talks to WEEX with waited 4 seconds before each price request, several times per check, five times slower than WEEX asks for. The pace now follows WEEX's published limit (500 weight per 10 seconds), and all open orders are read at once instead of pair by pair once that has proven complete. So the bot also sees TP hits, DCA fills and signals sooner. Settings > Program shows how long the last check took. Position cards say **Last price** (what the number always was), and PNL is counted from it. The pairs list shows the price too.
 - **New in v2.34**: **One buy per 15-minute candle** (signal ladder, range reversal, Manual + DCA), on by default. After the first entry or a DCA fill, the next DCA order goes out only when the next 15-minute candle starts (:00, :15, :30, :45). If the price has already gone past that DCA price by then, it buys at the price then. The card shows when the next DCA order goes out. Off = DCA orders can fill back to back, as before.
 - **New in v2.33**: Settings > **When this computer restarts**. *Start when Windows starts*: after a restart (Windows update, power cut) the bot starts by itself about a minute after Windows, before anyone signs in, and Windows starts it again a minute after a crash. Turning it on (at the computer itself) opens a window where Windows asks for your Windows password: a program that runs before sign-in needs it, Windows keeps it, the bot never sees it. It replaces "Start with Windows" from the icon (there is no icon by the clock before sign-in; open http://localhost:8787/). *Keep this computer awake*: Windows does not sleep while the bot runs.
 - **New in v2.32**: grid results tell the whole story. While a grid runs, its card shows the open steps (e.g. short 5,544 USDT, -48 USDT at the price now) and the total if closed now. When a grid is switched off, edited or deleted while it holds a position, the stop message says what it still holds; that position stays open as yours, and when it is closed (in the app or on WEEX) its result is added to the grid's entry in Position history and its stats, not left out. Turning a grid off cancels only the grid's own orders.
@@ -67,7 +68,7 @@ A trading bot that runs on your own computer and a control app you open on your 
 | History tab | Position history and the system log | Log |
 | Total equity, Wallet balance, Available, Used margin | The account figures, as an exchange names them | Account equity, Wallet, Margin available, Margin in use |
 | Unrealized PNL, Realized PNL, ROI | Open result, closed result, result as % of margin | open P&L, result |
-| Size, Margin, Entry price, Mark price, Est. liq. price | The position fields | position size, your money, entry, price now, liquidation price |
+| Size, Margin, Entry price, Last price, Est. liq. price | The position fields | position size, your money, entry, price now, liquidation price |
 | Open long / Open short / Add / Close | Order buttons. Close does partial and full closes | Long / Short / Add / Reduce / Close |
 | Amount (USDT) | Order size. Margin = amount / leverage | "Your money in this order" (that was the margin) |
 | TP, SL | Take profit, stop loss | target or sale price, stop |
@@ -152,7 +153,7 @@ Forgot the password: right-click the bot's icon by the clock and choose "Forgot 
 
 | Tab | What is there |
 |---|---|
-| Futures | Total equity, Unrealized PNL, Wallet balance, Available, Used margin. **Positions** (each with Size, Margin, Entry price, Mark price, Est. liq. price, TP / SL, Unrealized PNL, ROI, and Add / Close / Orders) and **Open orders** (each with a Cancel button). Account TP and trailing stop bar, Pause strategies, Take profit now |
+| Futures | Total equity, Unrealized PNL, Wallet balance, Available, Used margin. **Positions** (each with Size, Margin, Entry price, Last price, Est. liq. price, TP / SL, Unrealized PNL, ROI, and Add / Close / Orders) and **Open orders** (each with a Cancel button). Account TP and trailing stop bar, Pause strategies, Take profit now |
 | Strategies | The top-10 pairs by 24h volume with an Auto On/Off switch and Open long / Open short. Each strategy's signal and closed trades; Edit, Turn off, Start / Stop auto-trade, Copy to other pairs, Reset stats, Add strategy |
 | Markets | What each pair is doing across exchanges: taker buy ratio on spot and perps, open interest, funding rate, long/short ratio, liquidations |
 | Settings | Risk control (account TP, trailing stop, position limits), profit transfer, fees, API keys, trading mode, password |
@@ -160,7 +161,7 @@ Forgot the password: right-click the bot's icon by the clock and choose "Forgot 
 
 Things worth knowing:
 
-- **Where a position closes.** Each position card shows **TP / SL**: the price of its take-profit order and of its stop-loss, or "--" when there is none. Under it: how many DCA orders (or your own add orders) are open and the nearest one. **Orders** on the card opens the full list: type, side, price, amount and distance from the mark price. The list is read from the exchange itself (every 15 seconds, and right after the bot sends or cancels an order), so it shows what is really on the exchange, also in Read-only mode. In Demo mode it shows the simulated orders. Orders on a pair with no position are listed in the Open orders tab.
+- **Where a position closes.** Each position card shows **TP / SL**: the price of its take-profit order and of its stop-loss, or "--" when there is none. Under it: how many DCA orders (or your own add orders) are open and the nearest one. **Orders** on the card opens the full list: type, side, price, amount and distance from the last price. The list is read from the exchange itself (every 15 seconds, and right after the bot sends or cancels an order), so it shows what is really on the exchange, also in Read-only mode. In Demo mode it shows the simulated orders. Orders on a pair with no position are listed in the Open orders tab.
 - For about 20 seconds after a ladder's first entry there is no closing order yet: the bot waits for the exchange to show the position before it places the TP and the DCA orders.
 - **Green or red.** Unrealized PNL and ROI are green in profit and red in loss. Buy-side buttons and orders are green, sell-side ones red.
 - **Save.** Pressing Save (or any confirm button) closes the window at once. The answer comes as a message: what was done, or in red "Not saved: ..." (for an order: "Order failed: ...") with the reason; a red message stays until you tap it.
@@ -272,7 +273,7 @@ The settings come from the signal ladder on that pair; if there is none, from th
 
 **Fewer DCA orders than the strategy's number** are offered when the next one would sit at or past the liq. price, be under the exchange's min. order size, put the position over your position limits (Settings > Risk control), or need more margin than is available. The sheet says which.
 
-**A position already behind its entry price** by more than a quarter of a step gets its DCA orders spaced from the mark price, so none is placed where the price has already been. **A position already past the TP it would get** is offered no plan, and the button is not shown.
+**A position already behind its entry price** by more than a quarter of a step gets its DCA orders spaced from the last price, so none is placed where the price has already been. **A position already past the TP it would get** is offered no plan, and the button is not shown.
 
 **After Yes** the position's card reads **Manual + DCA**. At the bot's next check (a few seconds) the orders are on the exchange. From then on it is handled the way a signal ladder's trade is: after each DCA fill the TP moves to the new avg. entry price and covers the whole position; when the TP fills, the DCA orders left over are cancelled; Add and Close work as on any ladder; each DCA order has its own Cancel. Limit orders that were already open on the pair are cancelled and replaced by these (the sheet says how many); TP/SL trigger orders you set stay. There is no time limit on such a trade. It is filed in the History tab as Manual + DCA, and it does not appear on the Strategies tab. The pair's own strategy stands aside until it is closed, then waits out its same-side cooldown.
 
@@ -686,6 +687,7 @@ python tests/test_own_orders.py   the bot cancels only its own orders; a positio
 python tests/test_split.py        1000PEPE orders over WEEX's max order size go out in parts
 python tests/test_boot.py         the start-with-Windows task and keep awake
 python tests/test_dca_candle.py   one buy per 15-minute candle
+python tests/test_live_prices.py  live prices, the pace of requests, open orders in one request, how long a check takes
 python tests/test_market.py       the market picture, against Coinalyze's documented answers
 ```
 

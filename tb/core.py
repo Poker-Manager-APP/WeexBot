@@ -603,6 +603,39 @@ def mask(addr):
     return addr if len(addr) <= 10 else f"{addr[:4]}...{addr[-4:]}"
 
 
+def live_view(status, feed):
+    """The status the app gets, with the prices as they are this moment instead of at the bot's last check: last price, and the
+    size, unrealized PNL and equity that go with it ("mark" holds the last price: the bot values a position at the last price).
+    For the screen only: nothing the bot decides reads this. Returns the changed fields."""
+    if not feed or feed.age() > feed.FRESH or "positions" not in status:
+        return {}
+    out, d_upnl, total = [], 0.0, 0.0
+    for p in status["positions"]:
+        at = feed.price(p["symbol"])
+        if not at or not p["mark"]:
+            out.append(dict(p))
+            total += p["notional"]
+            continue
+        qty, d = p["notional"] / p["mark"], 1 if p["side"] == "long" else -1
+        upnl = d * qty * (at - p["entry"]) if p["entry"] else p["upnl"]
+        d_upnl += upnl - p["upnl"]
+        total += qty * at
+        out.append({**p, "mark": at, "notional": qty * at, "upnl": upnl})
+    equity = status["equity"] + d_upnl
+    for p in out:
+        p["x_equity"] = p["notional"] / equity if equity > 0 else None
+    prices = {s: feed.price(s) or v for s, v in status["prices"].items()}
+    top = []
+    for r in status.get("top") or []:
+        last, was = feed.price(r["symbol"]), r.get("last")
+        chg = r.get("change")
+        if last and was and chg is not None and chg > -1:
+            chg = last / (was / (1 + chg)) - 1                    # the 24-hour change moves with the price
+        top.append({**r, "last": last or was, "change": chg})
+    return {"positions": out, "upnl": status["upnl"] + d_upnl, "equity": equity, "account_leverage": total / equity if equity > 0 else None,
+            "prices": prices, "top": top, "price_age": round(feed.age(), 1)}
+
+
 class Bot:
     def __init__(self, cfg, ex, state_path=None, notify=None, clock=time.time, ask=None, ai_async=False, market=None):
         """`ask` is the Claude API caller from ai.make_ask(); None means AI strategies stay flat.
@@ -741,10 +774,31 @@ class Bot:
 
     # ------------------------------------------------------------ main loop body
     def step(self):
+        """One check. How long it took, and where the time went, is kept in self.took (Settings > Program, and the review page)."""
+        t0, self._laps = time.perf_counter(), []
+        try:
+            return self._check()
+        finally:
+            self._lap("rest")
+            total, parts = time.perf_counter() - t0, {}
+            for k, v in self._laps:
+                parts[k] = round(parts.get(k, 0.0) + v, 3)
+            self.took = {"s": round(total, 2), "parts": parts, "worst": round(max(total, (getattr(self, "took", None) or {}).get("worst", 0.0) * 0.98), 2)}
+
+    def _lap(self, name):
+        """Books the time since the last mark of this check under `name`."""
+        laps, now = getattr(self, "_laps", None), time.perf_counter()
+        if laps is not None:
+            laps.append((name, now - getattr(self, "_lap_at", now)))
+        self._lap_at = now
+
+    def _check(self):
+        self._lap_at = time.perf_counter()
         now, st = self.clock(), self.st
         self.yielded = False
         if self.S.get("off") or self.S.get("advisor"):            # turned off in the app: nothing is placed, moved, cancelled or closed.
             snap = self.ex.snapshot()                             # The account is only read, so the app still shows it and can turn the bot on
+            self._lap("account")
             try:                                                  # Advisor: the same, and each signal ladder's signals are read and sent to your phone
                 self._top_refresh(now)
             except Exception:
@@ -757,7 +811,9 @@ class Bot:
                         except Exception as e:
                             if self._once(f"advise:{s['id']}", 3600):
                                 self.log("error", f"{s['name']}: could not read the signals for {_pair(s['symbol'])}: {type(e).__name__}: {str(e)[:160]}")
+            self._lap("signals")
             self._orders_refresh(snap, now)
+            self._lap("orders")
             self._daily(snap, now)
             self._publish(snap, now)
             self.save()
@@ -767,6 +823,7 @@ class Bot:
             self.market.set_coins([mkt.coin_of(s["symbol"]) for s in self.S["strategies"] if s["enabled"]])
         g, base = self.S["guard"], self.S["account"]["base_stake_usdt"]
         snap = self.ex.snapshot()
+        self._lap("account")
         for sym in sorted(getattr(self.ex, "separated", None) or ()):
             if self._once(f"separated:{sym}", 6 * 3600):
                 self.log("error", f"{self.exn} holds {_pair(sym)} as separated positions (isolated margin, separated mode): every fill is its own "
@@ -817,6 +874,7 @@ class Bot:
                             self.log("error", f"{s['name']}: {type(e).__name__}: {str(e)[:200]}", alert=True)
                 if not self.yielded:
                     snap = self._mlad_step(snap, now, not self.S["paused"])
+                self._lap("strategies")
         if not self.yielded:
             try:
                 self._hand_step(snap, now)
@@ -829,11 +887,13 @@ class Bot:
                 self._board(now)
             except Exception:
                 pass
+            self._lap("signals board")
             try:
                 self._top_refresh(now)
             except Exception:
                 pass
             self._orders_refresh(snap, now)
+            self._lap("orders")
         self._publish(self.ex.snapshot() if st["bank_job"] else snap, now)
         self.save()
         return self.status
@@ -3661,6 +3721,7 @@ class Bot:
         r["rules"] = [{**copy.deepcopy(s), "state": copy.deepcopy(self.st["strat"].get(s["id"], {}))} for s in self.S["strategies"]]
         r["fees"], r["banked"], r["started"] = dict(self.cfg["fees"]), copy.deepcopy(self.st["banked"]), self.st.get("started")
         r["hand"] = copy.deepcopy(self.st.get("hand", {}))        # positions placed by hand that are open now
+        r["took"] = copy.deepcopy(getattr(self, "took", None))    # how long the last check took, and where the time went
         return r
 
     # ------------------------------------------------------------ status for the app
