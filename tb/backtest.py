@@ -68,9 +68,9 @@ class Replay:
         return None
 
 
-def run(strategy, m5, start_usdt, guard, fees, contract_size, min_usdt=None, progress=None, stop=None):
+def run(strategy, m5, start_usdt, guard, fees, contract_size, min_usdt=None, progress=None, stop=None, begin=None):
     """Replays `strategy` over `m5` ([t_ms, open, high, low, close, volume], oldest first; the first WARMUP_DAYS are history
-    only). Returns the summary, the trades and the balance curve."""
+    only, or everything before `begin` (ms) when that is given). Returns the summary, the trades and the balance curve."""
     if strategy["kind"] not in CAN:
         raise ValueError("a backtest works for the signal ladder, range reversal, grid, ladder and the chart-signal strategies")
     s = copy.deepcopy(strategy)
@@ -96,7 +96,7 @@ def run(strategy, m5, start_usdt, guard, fees, contract_size, min_usdt=None, pro
         hours["hours"].add(int(feed.t // 3600))
         return block(st_, ss_, why)
     bot._sl_block = counted
-    t_start = m5[0][0] + WARMUP_DAYS * 86_400_000
+    t_start = begin or m5[0][0] + WARMUP_DAYS * 86_400_000
     first = next(i for i, r in enumerate(m5) if r[0] >= t_start)
     curve, peak, dd, n = [], float(start_usdt), 0.0, len(m5) - first
     p0 = m5[first][1]

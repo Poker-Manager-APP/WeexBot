@@ -115,3 +115,10 @@ button.long.solid,button.short.solid{color:#fff;border-color:transparent}
 nav button.on{border-top-color:var(--bar)}
 .tag.live{font-weight:600}
 .bar{height:6px;background:var(--line);border-radius:99px;overflow:hidden;margin:6px 0 10px}.bar i{display:block;height:100%;background:var(--bar)}
+
+/* v2.37: signal scorecard and settings finder */
+.lvls{display:flex;gap:6px;overflow-x:auto;padding-bottom:2px}.lvls button{flex:0 0 auto}
+.fopt{border:1px solid var(--line);border-radius:10px;padding:12px;margin:10px 0}.fopt.best{border-color:var(--good)}
+#sheetbox p.lead{color:var(--ink)}
+.nowrap{white-space:nowrap}
+.sigrow{padding:9px 0;border-top:1px solid var(--line)}.sigrow>div{display:flex;justify-content:space-between;gap:10px}.sigrow .t{font-weight:600}

@@ -1,1 +1,1 @@
-v2.36: The app reloads itself after an update and stays on the same tab; it waits while a form is open. Reload the page by hand one last time after installing this version.
+v2.37: Signal scorecard (History > Signals): every signal is followed for 24 hours and scored per coin and side. Find settings on each signal strategy: tries hundreds of settings on past candles and checks the best ones on days it has not seen.

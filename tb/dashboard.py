@@ -176,7 +176,8 @@ def make_handler(app, auth):
                 with open(os.path.join(WEB, name), "rb") as f:
                     body = f.read()
                 return self._send(200, body.replace(b'data-page=""', f'data-page="{PAGE}"'.encode(), 1) if path == "/" else body, ctype)
-            if path not in ("/api/status", "/api/live", "/api/meta", "/api/keys", "/api/app", "/api/report", "/review", "/api/update", "/api/backtest"):
+            if path not in ("/api/status", "/api/live", "/api/meta", "/api/keys", "/api/app", "/api/report", "/review", "/api/update", "/api/backtest",
+                            "/api/finder", "/api/score"):
                 return self._json(404, {"error": "not found"})
             if path in ("/api/report", "/review") and self._local():   # the review page: read-only, no keys in it, and without a password
                 return self._json(200, app.report() if hasattr(app, "report") else app.status())   # only for a browser on the bot's own computer
@@ -194,6 +195,10 @@ def make_handler(app, auth):
                 return self._json(200, app.report() if hasattr(app, "report") else app.status())
             if path == "/api/backtest":
                 return self._json(200, app.backtest_status() if hasattr(app, "backtest_status") else {})
+            if path == "/api/finder":
+                return self._json(200, app.finder_status())
+            if path == "/api/score":
+                return self._json(200, app.scorer.card(app.mode))
             if path == "/api/update":
                 try:
                     return self._json(200, app.update_check())
@@ -266,7 +271,7 @@ def make_handler(app, auth):
             if path == "/api/logout":
                 return self._json(200, {"ok": True}, (self._cookie("", 0),))
             if path not in ("/api/cmd", "/api/keys/set", "/api/keys/remove", "/api/mode", "/api/password", "/api/app", "/api/alert-test", "/api/reset-mode",
-                            "/api/exchange", "/api/update", "/api/backtest"):
+                            "/api/exchange", "/api/update", "/api/backtest", "/api/finder", "/api/score"):
                 return self._json(404, {"error": "not found"})
             if not self._authed():
                 return self._signin()
@@ -287,6 +292,17 @@ def make_handler(app, auth):
                     return self._json(200, {"ok": True, "msg": app.backtest_start(str(body.get("id") or ""), body.get("days") or 0, body.get("fields"))})
                 except (ValueError, TypeError) as e:
                     return self._json(400, {"error": str(e)})
+
+            if path == "/api/finder":                             # the same: past candles on the practice exchange
+                try:
+                    return self._json(200, {"ok": True, "msg": app.finder_stop() if body.get("stop") else app.finder_start(str(body.get("id") or ""), body.get("days") or 0)})
+                except (ValueError, TypeError) as e:
+                    return self._json(400, {"error": str(e)})
+            if path == "/api/score":                              # start the scorecard again from nothing
+                if body.get("clear") is not True:
+                    return self._json(400, {"error": "nothing to do"})
+                app.scorer.clear()
+                return self._json(200, {"ok": True, "msg": "the scorecard starts again from now"})
 
             if path == "/api/alert-test":
                 try:

@@ -7,7 +7,7 @@ Files in the settings folder
     vault.bin         app password and API keys (encrypted by Windows on Windows)
     local.json        choices made in the app that are not trading rules (mode, exchange, alerts, fees, access)
     state_weex_<mode>.json everything the bot remembers for that mode
-    state_weex_<mode>.json   the same for WEEX: each exchange keeps its own books
+    signals.json      every signal of the last weeks and how it turned out (the scorecard)
     bot.log           what would otherwise be printed (only when started as a program without a console)
 """
 import copy
@@ -24,7 +24,7 @@ import urllib.request
 from . import ai, core, dashboard, market
 from . import vault as vaultmod
 from .exchange import WeexExchange, PaperExchange, LiveFeed, PriceFeed, feed_ids, EXCHANGES, PACE_BACKTEST
-from . import backtest, desktop, update, __version__
+from . import backtest, desktop, score, tune, update, __version__
 
 MODES = ("paper", "dry_run", "live")
 
@@ -66,6 +66,8 @@ class App:
         self.note, self.mode, self.fail = "starting", "paper", None
         self.restart, self.quit = threading.Event(), threading.Event()
         self._wipe = False
+        self.scorer = score.Scorer(os.path.join(home, "signals.json"), self._minutes)
+        self._job_lock = threading.Lock()
 
     # ---- settings kept outside the trading rules
     def _local(self):
@@ -299,12 +301,18 @@ class App:
         b = getattr(self, "_bt", None) or {}
         return {k: b.get(k) for k in ("running", "step", "progress", "result", "error", "id", "days", "name")}
 
-    def backtest_start(self, sid, days, fields=None):
-        bot = self.bot
-        if not bot:
+    def _testing(self):
+        """The bot and the strategy a backtest or a settings search is for. One of them runs at a time."""
+        if not self.bot:
             raise ValueError("the bot is not running yet")
         if (getattr(self, "_bt", None) or {}).get("running"):
             raise ValueError("a backtest is already running")
+        if (getattr(self, "_fi", None) or {}).get("running"):
+            raise ValueError("the settings finder is running: wait for it to finish, or stop it")
+        return self.bot
+
+    def backtest_start(self, sid, days, fields=None):
+        bot = self._testing()
         s = next((x for x in bot.S["strategies"] if x["id"] == sid), None)
         if not s:
             raise ValueError("that strategy is gone")
@@ -329,26 +337,79 @@ class App:
         threading.Thread(target=self._bt_run, args=(job,) + args, daemon=True).start()
         return f"backtest of {s['name']} over {days} days started"
 
+    def _past_feed(self):
+        """A connection of its own for past candles (backtests, the settings finder, the scorecard): the bot's is left alone."""
+        with self._job_lock:
+            if getattr(self, "_bt_feed", None) is None:
+                self._bt_feed = self._paper_feed()
+                if hasattr(getattr(self._bt_feed, "x", None), "rateLimit"):
+                    self._bt_feed.x.rateLimit = PACE_BACKTEST         # and a smaller share of what WEEX allows
+            return self._bt_feed
+
+    def _past(self, sym, days, progress=None):
+        """5-minute candles of the last `days` days plus what the signals need before them."""
+        f = self._past_feed()
+        now_ms = int(time.time() // 300 * 300 * 1000)
+        since = now_ms - (days + backtest.WARMUP_DAYS) * 86_400_000
+        cache = getattr(self, "_bt_cache", None) or {}
+        cache = self._bt_cache = {k: v for k, v in cache.items() if time.time() - v[0] < 3600}      # an hour, every coin tested
+        c = cache.get(sym)
+        if c and c[1] <= since:
+            m5 = [r for r in c[2] if r[0] >= since]
+        else:
+            m5 = f.history(sym, "5m", since, now_ms, progress)
+            cache[sym] = (time.time(), since, m5)
+        if len(m5) < (backtest.WARMUP_DAYS + 1) * 288 * 0.9:
+            raise ValueError(f"{self.exchange_info().get('name', 'the exchange')} gave too few candles for {core._pair(sym)} ({len(m5)})")
+        return m5, f
+
+    def _minutes(self, sym, since_ms, until_ms):
+        """1-minute candles for the scorecard."""
+        return self._past_feed().history(sym, "1m", since_ms, until_ms)
+
+    # ---- settings finder: many settings of one strategy over past candles, checked on days it did not learn from
+    def finder_status(self):
+        b = getattr(self, "_fi", None) or {}
+        return {k: b.get(k) for k in ("running", "step", "progress", "result", "error", "id", "days", "name")}
+
+    def finder_start(self, sid, days):
+        bot = self._testing()
+        s = next((x for x in bot.S["strategies"] if x["id"] == sid), None)
+        if not s:
+            raise ValueError("that strategy is gone")
+        if s["kind"] not in core.SLAD:
+            raise ValueError("the settings finder works for the signal ladder and range reversal strategies")
+        days = int(days)
+        if days not in (30, 60):
+            raise ValueError("pick 30 or 60 days")
+        eq = float((bot.status or {}).get("equity") or bot.S["account"]["base_stake_usdt"])
+        job = self._fi = {"running": True, "step": "getting candles", "progress": 0.0, "id": sid, "days": days, "name": s["name"], "result": None, "error": None, "stop": False}
+        threading.Thread(target=self._fi_run, args=(job, copy.deepcopy(s), days, eq, copy.deepcopy(bot.S["guard"]), dict(self.cfg["fees"])), daemon=True).start()
+        return f"the settings finder is looking at {core._pair(s['symbol'])} over {days} days"
+
+    def finder_stop(self):
+        job = getattr(self, "_fi", None) or {}
+        if not job.get("running"):
+            raise ValueError("the settings finder is not running")
+        job["stop"] = True
+        return "stopping the settings finder"
+
+    def _fi_run(self, job, s, days, eq, guard, fees):
+        try:
+            m5, f = self._past(s["symbol"], days, lambda x: job.update(progress=0.2 * x))
+            if len(m5) < (backtest.WARMUP_DAYS + 12) * 288:
+                raise ValueError(f"there are only {len(m5) // 288} days of candles for {core._pair(s['symbol'])}: too few to keep some back for the check")
+            job["result"] = tune.find(s, m5, eq, guard, fees, f.contract_size(s["symbol"]), getattr(f, "min_usdt", None),
+                                      progress=lambda what, x: job.update(step=what, progress=0.2 + 0.8 * x), stop=lambda: job["stop"] or self.quit.is_set())
+        except Exception as e:
+            job["error"] = "stopped" if job["stop"] else str(e)[:300] if isinstance(e, ValueError) else f"{type(e).__name__}: {str(e)[:200]}"
+        finally:
+            job.update(running=False, step="done", progress=1.0)
+
     def _bt_run(self, job, s, days, eq, guard, fees):
         try:
             sym = s["symbol"]
-            if getattr(self, "_bt_feed", None) is None:
-                self._bt_feed = self._paper_feed()                    # its own connection: the bot's is left alone
-                if hasattr(getattr(self._bt_feed, "x", None), "rateLimit"):
-                    self._bt_feed.x.rateLimit = PACE_BACKTEST         # and a smaller share of what WEEX allows
-            f = self._bt_feed
-            now_ms = int(time.time() // 300 * 300 * 1000)
-            since = now_ms - (days + backtest.WARMUP_DAYS) * 86_400_000
-            cache = getattr(self, "_bt_cache", None) or {}
-            cache = self._bt_cache = {k: v for k, v in cache.items() if time.time() - v[0] < 3600}      # an hour, every coin tested
-            c = cache.get(sym)
-            if c and c[1] <= since:
-                m5 = [r for r in c[2] if r[0] >= since]
-            else:
-                m5 = f.history(sym, "5m", since, now_ms, lambda x: job.update(progress=0.5 * x))
-                cache[sym] = (time.time(), since, m5)
-            if len(m5) < (backtest.WARMUP_DAYS + 1) * 288 * 0.9:
-                raise ValueError(f"{self.exchange_info().get('name', 'the exchange')} gave too few candles for {core._pair(sym)} ({len(m5)})")
+            m5, f = self._past(sym, days, lambda x: job.update(progress=0.5 * x))
             job.update(step="running the strategy", progress=0.5)
             job["result"] = backtest.run(s, m5, eq, guard, fees, f.contract_size(sym), getattr(f, "min_usdt", None),
                                          progress=lambda x: job.update(progress=0.5 + 0.5 * x))
@@ -448,11 +509,28 @@ class App:
                 nets = ", ".join((info or {}).get("all") or []) or "none"
                 bot.log("bank", f"{b['coin']} cannot be withdrawn on '{b['network']}' right now ({prof['name']} lists: {nets}). Profit will wait "
                                 f"in the spot wallet and the transfer will keep retrying until the destination is fixed in Settings.", alert=True)
+        self._score(bot, mode)
         bot.control = True            # the server hands status only to a signed-in session, so the full rules always travel
         if hasattr(ex, "wallet_includes_upnl"):
             ex.wallet_includes_upnl = bool(bot.S["account"].get("wallet_includes_upnl", False))
         self.cfg, self.mode, self.bot = cfg, mode, bot
         return bot
+
+    def _score(self, bot, mode):
+        """Signals go to the scorecard from here on, and the ones still in the bot's log are scored as well."""
+        bot.on_signal = lambda t, symbol, d, px, name, kind, votes, of, at, sent: self.scorer.add(
+            score.new(t, symbol, d, px, name, kind, votes, of, at, mode, sent))
+        pairs = {core._pair(s["symbol"]): s["symbol"] for s in bot.S["strategies"]}
+        for ev in bot.st["events"]:
+            try:
+                g = score.parse(ev, lambda p: pairs.get(p) or (f"{p[:-4]}/USDT:USDT" if p.endswith("USDT") and len(p) > 4 else None))
+                if g:
+                    g["mode"] = mode
+                    self.scorer.add(g)
+            except Exception:
+                pass
+        if hasattr(self._paper_feed, "history"):
+            self.scorer.start()
 
     def _live_prices(self, ex):
         """Starts the live prices (once) and lets this exchange use them. The bot works without them: it then asks for prices itself."""
@@ -511,7 +589,8 @@ class App:
         for _ in range(3):                                        # the bot's own thread may be writing: try again rather than fail
             try:
                 if bot and bot.status:
-                    return {**bot.report(), "version": __version__, "note": self.note, "fail": self.fail, "price_feed": self._price_note()}
+                    return {**bot.report(), "version": __version__, "note": self.note, "fail": self.fail, "price_feed": self._price_note(),
+                            "score": self.scorer.card(self.mode), "finder": self.finder_status()}
                 break
             except RuntimeError:
                 time.sleep(0.05)
@@ -585,6 +664,8 @@ class App:
                     os.remove(self._state_path(self.mode))
                 except OSError:
                     pass
+        self.scorer.stop.set()
+        self.scorer.wake.set()
         if self.feed:
             self.feed.stop.set()
         if self.server:

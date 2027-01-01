@@ -1,4 +1,4 @@
-# Trading bot v2.36 (WEEX)
+# Trading bot v2.37 (WEEX)
 
 A trading bot that runs on your own computer and a control app you open on your phone or desktop.
 
@@ -11,6 +11,7 @@ A trading bot that runs on your own computer and a control app you open on your 
 - **Top 10 coins by volume** with an On/Off button each, and fast (5-minute) settings on every signal strategy. See section 4.
 - **Signal ladder** (new in v2.6): enters long or short when the fast signals agree, with the TP and the next DCA order resting on the exchange as limit orders, sized by each coin's volatility. See section 4.
 - **Review page** (new in v2.6): one read-only address with everything the bot has done, for a second pair of eyes. See section 8b.
+- **New in v2.37**: **Signal scorecard** (History > Signals, or Scorecard on the Futures tab): every signal is followed for 24 hours on 1-minute candles and scored. For each distance (0.5% to 5%) it shows how often the price went that far the signal's way before going that far against it (50% is a coin flip), how often it got there at all, how long that took and how far it went against you first; per coin and side, and by where the price was in its 24 h range. Signals still in the log from before this version are scored too. **Find settings** on each signal ladder and range reversal: tries hundreds of mixes of TP, DCA step, DCA orders, leverage (never more than yours) and sides on the older two thirds of 30 or 60 days, then runs the best ones on the newest third, which it has not seen. Only a pick that also beats your settings there gets a Use button.
 - **New in v2.36**: the app reloads itself after the bot is updated, on every phone and computer that has it open, and stays on the same tab. It waits while a form is open or something is being typed. (A page opened before v2.36 does not know this yet: reload it by hand one last time.)
 - **New in v2.35**: faster. **Prices, PNL, ROI and equity on the screen update every 2 seconds**, however long the bot's own check takes: one request reads every pair's last price, next to the checks. **The checks themselves are much shorter**: the library the bot talks to WEEX with waited 4 seconds before each price request, several times per check, five times slower than WEEX asks for. The pace now follows WEEX's published limit (500 weight per 10 seconds), and all open orders are read at once instead of pair by pair once that has proven complete. So the bot also sees TP hits, DCA fills and signals sooner. Settings > Program shows how long the last check took. Position cards say **Last price** (what the number always was), and PNL is counted from it. The pairs list shows the price too.
 - **New in v2.34**: **One buy per 15-minute candle** (signal ladder, range reversal, Manual + DCA), on by default. After the first entry or a DCA fill, the next DCA order goes out only when the next 15-minute candle starts (:00, :15, :30, :45). If the price has already gone past that DCA price by then, it buys at the price then. The card shows when the next DCA order goes out. Off = DCA orders can fill back to back, as before.
@@ -688,6 +689,8 @@ python tests/test_own_orders.py   the bot cancels only its own orders; a positio
 python tests/test_split.py        1000PEPE orders over WEEX's max order size go out in parts
 python tests/test_boot.py         the start-with-Windows task and keep awake
 python tests/test_dca_candle.py   one buy per 15-minute candle
+python tests/test_score.py     the signal scorecard
+python tests/test_tune.py      the settings finder against the code that trades
 python tests/test_live_prices.py  live prices, the pace of requests, open orders in one request, how long a check takes
 python tests/test_market.py       the market picture, against Coinalyze's documented answers
 ```

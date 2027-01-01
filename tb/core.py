@@ -651,6 +651,8 @@ class Bot:
         self.control = bool(cfg["dashboard"].get("password"))
         self.st = self._load()
         self.status, self._q = {}, queue.Queue()
+        self.on_signal = None                                 # set by the program: each signal goes to the scorecard (tb/score.py)
+        self._slow = {}                                       # the 15-minute and hourly signals, kept until one of their candles closes
         self.top, self._top_at, self._top_try = [], 0.0, -1e18    # top coins by 24-hour volume on this exchange
         self.orders, self._orders_at, self._orders_err, self._orders_for = [], None, None, ()    # orders resting on the exchange, for the app
         self._orders_stale = False
@@ -872,6 +874,11 @@ class Bot:
                         st["strat"].setdefault(s["id"], {})["err"] = {"t": now, "msg": f"{type(e).__name__}: {str(e)[:160]}"}     # shown in red on its card
                         if self._once(f"sterr:{s['id']}", 900):
                             self.log("error", f"{s['name']}: {type(e).__name__}: {str(e)[:200]}", alert=True)
+                    if self.on_signal and s["enabled"] and s["kind"] in SLAD:
+                        try:                                    # its signals go on the scorecard, traded or not
+                            self._advise(s, now, send=False)
+                        except Exception:
+                            pass
                 if not self.yielded:
                     snap = self._mlad_step(snap, now, not self.S["paused"])
                 self._lap("strategies")
@@ -1391,16 +1398,20 @@ class Bot:
         h = self.ex.closed_candles(sym, "1h", 120)
         if len(m5) < 30 or len(q) < 100 or len(h) < 35:
             return None
-        c5, cq, ch = [x[1] for x in m5], [x[1] for x in q], [x[1] for x in h]
-        rows = [("Trend, 5 min", strat.ema_trend(c5, 9, 21, False)), ("Trend, 15 min", strat.ema_trend(cq, 9, 21, False)),
-                ("MACD, 15 min", strat.macd(cq, 12, 26, 9, False)), ("Breakout, 15 min", strat.breakout(cq, 24, 8, False)),
-                ("RSI, 15 min", strat.rsi(cq, 14, 30.0, 50.0, False)), ("Bollinger, 15 min", strat.bollinger(cq, 20, 2.0, False)),
-                ("Trend, 1 h", strat.ema_trend(ch, 10, 30, False))]
-        w = cq[-97:]
-        unit = sum(abs(b / a - 1) for a, b in zip(w, w[1:])) / max(1, len(w) - 1)
+        mark, kept = (q[0], q[-1], h[0], h[-1]), self._slow.get(sym)
+        if not kept or kept[0] != mark:                       # only when a 15-minute or hourly candle has closed since
+            cq, ch = [x[1] for x in q], [x[1] for x in h]
+            w = cq[-97:]
+            kept = self._slow[sym] = (mark, [
+                ("Trend, 15 min", strat.ema_trend(cq, 9, 21, False)), ("MACD, 15 min", strat.macd(cq, 12, 26, 9, False)),
+                ("Breakout, 15 min", strat.breakout(cq, 24, 8, False)), ("RSI, 15 min", strat.rsi(cq, 14, 30.0, 50.0, False)),
+                ("Bollinger, 15 min", strat.bollinger(cq, 20, 2.0, False)), ("Trend, 1 h", strat.ema_trend(ch, 10, 30, False))],
+                sum(abs(b / a - 1) for a, b in zip(w, w[1:])) / max(1, len(w) - 1), min(w), max(w))
+        rows = [("Trend, 5 min", strat.ema_trend([x[1] for x in m5], 9, 21, False))] + kept[1]
+        unit = kept[2]
         fresh = now * 1000 - (q[-1][0] + 900_000) < 20 * 60_000 and now * 1000 - (m5[-1][0] + 300_000) < 10 * 60_000
         return {"rows": rows, "up": sum(v > 0 for _, v in rows), "down": sum(v < 0 for _, v in rows), "unit": unit, "fresh": fresh,
-                "lo": min(w), "hi": max(w)}
+                "lo": kept[3], "hi": kept[4]}
 
     def _entry(self, s, sym, fs, px):
         """Which way a signal-ladder-type strategy would open now. Signal ladder: the seven fast signals. Range reversal: the
@@ -2590,10 +2601,11 @@ class Bot:
 
     SIG_GAP = 30 * 60          # Advisor: the same side is not sent again for one strategy within 30 minutes
 
-    def _advise(self, s, now):
+    def _advise(self, s, now, send=True):
         """Advisor: read the strategy's seven fast signals and send a message each time they come to agree on a side
         (long or short, whatever the strategy trades). The same side again only after the agreement broke and at least
-        SIG_GAP later; the other side at once. Nothing is placed."""
+        SIG_GAP later; the other side at once. Nothing is placed. With send=False (Advisor off) the signal only goes on the
+        scorecard: no message, and nothing on the strategy's card changes."""
         sym, ss = s["symbol"], self._ss(s)
         if now - ss.get("adv_t", -1e18) < 30:
             return
@@ -2601,31 +2613,42 @@ class Bot:
         fs = self._fast(sym, now)
         if not fs:
             return
-        ss.update(fast={"rows": fs["rows"], "up": fs["up"], "down": fs["down"], "unit": fs["unit"]}, ready=True)
+        rows = fs["rows"]
+        if send:
+            ss.update(fast={"rows": fs["rows"], "up": fs["up"], "down": fs["down"], "unit": fs["unit"]}, ready=True)
         if not fs["fresh"]:
             return
         px = self.ex.last_price(sym)
         if s["kind"] == "range_reversal":
             en = self._entry({**s, "long_only": False}, sym, fs, px)
-            ss["fast"].update(rows=en["rows"], up=en["up"], down=en["down"])
+            rows = en["rows"]
+            if send:
+                ss["fast"].update(rows=en["rows"], up=en["up"], down=en["down"])
             d = en["d"]
         else:
             need = int(s["fast_agree"])
             d = 1 if fs["up"] >= need else (-1 if fs["down"] >= need else 0)
-        sa = ss.setdefault("salert", {"on": 0, "dir": 0, "t": -1e18})
+        sa = ss.setdefault("salert" if send else "strack", {"on": 0, "dir": 0, "t": -1e18})
         was, sa["on"] = sa["on"], d
         if d == 0 or d == was or (d == sa["dir"] and now - sa["t"] < self.SIG_GAP):
             return
         sa.update(dir=d, t=now, px=px)
-        sg = self.st.setdefault("sig_times", [])
-        sg.append(now)
-        del sg[:-500]
+        if send:
+            sg = self.st.setdefault("sig_times", [])
+            sg.append(now)
+            del sg[:-500]
         q = [x[1] for x in self.ex.closed_candles(sym, "15m", 300)][-96:] + [px]
         lo, hi = min(q), max(q)
         at = (px - lo) / (hi - lo) if hi > lo else 0.5
         where = "near the top" if at >= 0.8 else "near the bottom" if at <= 0.2 else "mid-range"
-        rows = ss["fast"]["rows"]
         votes = sum(1 for _, v in rows if v and (v > 0) == (d > 0))
+        if self.on_signal:                                        # the scorecard follows it from here
+            try:
+                self.on_signal(t=now, symbol=sym, d=d, px=px, name=s["name"], kind=s["kind"], votes=votes, of=len(rows), at=round(at, 4), sent=send)
+            except Exception:
+                pass
+        if not send:
+            return
         against = [n for n, v in rows if v and (v > 0) != (d > 0)]
         flat = [n for n, v in rows if not v]
         what = (f"range reversal ({votes} of 3 agree)" if s["kind"] == "range_reversal" else f"{votes} of 7 signals agree")
@@ -2644,6 +2667,7 @@ class Bot:
         self.S["advisor"] = True
         for s in self.S["strategies"]:
             self._ss(s).pop("salert", None)                       # signals already agreeing now are sent at the first check
+            self._ss(s).pop("adv_t", None)
         if self.notify:
             try:
                 self.notify("control", "Advisor is ON: the bot sends the signals and places no orders.")

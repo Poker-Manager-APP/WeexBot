@@ -488,7 +488,7 @@ function overview(s) {
     <div class="pgrid" style="margin-top:12px">${cell("Wallet balance", n(s.wallet))}${cell("Available", n(s.available))}${cell("Used margin", n(used), "ra")}</div>
     <div class="mbar" title="share of the margin that is in use"><i style="width:${tot > 0 ? Math.min(100, 100 * used / tot).toFixed(1) : 0}%"></i></div>
     ${s.off ? "" : `<div class="onoff ctl"><span class="sub">Bot is <b class="good">on</b></span><button class="small danger" data-act="bot-off">Turn the bot off</button></div>`}
-    ${s.off ? "" : `<div class="onoff ctl"><span class="sub">Advisor <b class="${s.advisor ? "good" : ""}">${s.advisor ? "on" : "off"}</b></span><button class="small" data-act="${s.advisor ? "adv-off" : "adv-on"}">${s.advisor ? "Turn Advisor off" : "Turn Advisor on"}</button></div>`}</div>`;
+    ${s.off ? "" : `<div class="onoff ctl"><span class="sub">Advisor <b class="${s.advisor ? "good" : ""}">${s.advisor ? "on" : "off"}</b></span><span class="nowrap"><button class="small" data-act="sc-open">Scorecard</button> <button class="small" data-act="${s.advisor ? "adv-off" : "adv-on"}">${s.advisor ? "Turn off" : "Turn on"}</button></span></div>`}</div>`;
   h += `<div class="card"><div class="stabs"><button class="${posView === "positions" ? "on" : ""}" data-act="pos-view" data-view="positions">Positions (${pos.length})</button>
     <button class="${posView === "orders" ? "on" : ""}" data-act="pos-view" data-view="orders">Open orders (${nOrders})</button></div>`;
   if (posView === "positions") {
@@ -652,6 +652,7 @@ function strategyCards(s) {
         <button class="small" data-act="s-trade" data-id="${esc(x.id)}">${x.trade ? "Stop auto-trade" : "Start auto-trade"}</button>
         <button class="small" data-act="s-copy" data-id="${esc(x.id)}">Copy to other pairs</button>
         ${CAN_BT.includes(x.kind) ? `<button class="small" data-act="bt" data-id="${esc(x.id)}">Backtest</button>` : ""}
+        ${SLAD.includes(x.kind) ? `<button class="small" data-act="fi" data-id="${esc(x.id)}">Find settings</button>` : ""}
         <button class="small" data-act="s-reset" data-id="${esc(x.id)}">Reset stats</button>
         <button class="small danger" data-act="s-del" data-id="${esc(x.id)}">Delete</button></div></div>`;
   }
@@ -786,7 +787,9 @@ const KIND = {floor: "trailing stop", goal: "account TP", bank: "transfer", cap:
 function log(s) {
   const tr = (s.trades || []).slice().reverse();
   let h = `<div class="card"><div class="stabs"><button class="${logView === "trades" ? "on" : ""}" data-act="log-view" data-view="trades">Position history</button>
+    <button class="${logView === "signals" ? "on" : ""}" data-act="log-view" data-view="signals">Signals</button>
     <button class="${logView === "system" ? "on" : ""}" data-act="log-view" data-view="system">System log</button></div>`;
+  if (logView === "signals") return h + scoreView() + `</div>`;
   if (logView === "system") {
     if (!s.events.length) h += `<div class="empty">Nothing yet.</div>`;
     for (const e of s.events.slice().reverse()) {
@@ -1093,6 +1096,87 @@ function editStrategy(x) {
             v => cmd("strategy_set", {id: x.id, fields: v}));
 }
 
+// ---------------------------------------------------------------- settings finder
+let FI = null, fiTimer = 0;
+const setLine = f => (f.fixed_pct ? `TP ${+(100 * f.tp_pct).toFixed(3)}% · DCA step ${+(100 * f.dca_pct).toFixed(3)}%` : `TP ${f.vol_target} units · DCA step ${f.vol_step} units`)
+  + ` · ${f.ladder_adds} DCA order${f.ladder_adds === 1 ? "" : "s"} · ${f.exchange_leverage}x · ${f.long_only ? "long only" : "long &amp; short"}`;
+function finderSheet(x, r) {
+  const res = r && r.result, run = r && r.running;
+  let h = `<h3>Find settings · ${esc(x.name)}</h3><p>Tries hundreds of mixes of TP, DCA step, number of DCA orders, leverage (yours or lower) and long only or both sides on past ${esc(EXN())} candles. It picks the best on the older days, then tests those picks on the newest days, which it has not seen. No orders are placed.</p>`;
+  if (run) h += `<p><b>${esc(r.step || "working")}…</b> ${Math.round(100 * (r.progress || 0))}%</p><div class="bar"><i style="width:${Math.round(100 * (r.progress || 0))}%"></i></div><p>You can close this and come back: it keeps going.</p>`;
+  if (r && r.error) h += `<p class="bad">${esc(cap1(r.error))}</p>`;
+  if (res) {
+    const cur = res.current, good = res.picks.filter(p => p.held), ld = Math.round(res.learn_days), cd = Math.round(res.check_days);
+    const box = (t, o, best) => `<div class="fopt${best ? " best" : ""}"><b>${t}</b><div class="sub">${setLine(o.fields)}${o.L && o.L < o.fields.exchange_leverage ? ` (runs at ${o.L}x: lowered so every DCA fits)` : ""}</div>
+      <div class="pgrid two" style="margin-top:8px"><div><div class="k">Newest ${cd} days (the test)</div><div class="v2 ${pnlc(o.check.pct)}">${pct(o.check.pct, 1)}</div><div class="sub">drop ${pct(-o.check.dd, 1)} · ${o.check.won} of ${o.check.trades} won${o.check.liq ? ` · <span class="bad">${o.check.liq} liquidated</span>` : ""}</div></div>
+      <div class="ra"><div class="k">Older ${ld} days</div><div class="v2 ${pnlc(o.learn.pct)}">${pct(o.learn.pct, 1)}</div><div class="sub">drop ${pct(-o.learn.dd, 1)} · ${o.learn.won} of ${o.learn.trades} won${o.learn.liq ? ` · <span class="bad">${o.learn.liq} liquidated</span>` : ""}</div></div></div>
+      ${best ? `<div class="row ctl"><button class="pri small" data-act="fi-use" data-id="${esc(x.id)}" data-i="${res.picks.indexOf(o)}">Use these settings</button></div>` : ""}</div>`;
+    h += `<h4 class="grp">${esc(sym(res.symbol))} · ${res.tried} different settings tried</h4>`;
+    h += good.length ? `<p class="lead"><b class="good">${good.length === 1 ? "One pick" : good.length + " picks"} beat your settings on days ${good.length === 1 ? "it" : "they"} had not seen.</b></p>`
+       : res.picks.length ? `<p class="lead"><b>Keep your settings.</b> The best ones from the older days did not beat yours on the newest ${cd} days: they only fitted the past.</p>`
+       : `<p class="lead"><b class="bad">No setting made money here.</b> None of the ${res.tried} was profitable on the older days without a liquidation. On this pair the signals are the problem, not the settings.</p>`;
+    h += box("Your settings now", cur, false) + res.picks.map((p, i) => box(`Pick ${i + 1}${p.held ? "" : " · did not hold up"}`, p, p.held)).join("");
+    h += `<div class="sub">${esc(sym(res.symbol))} itself: ${pct(res.hold.check, 1)} over the newest ${cd} days, ${pct(res.hold.learn, 1)} over the older ${ld}. ${res.profitable} of the ${res.tried} settings made money on the older days. Results are on your balance now, after fees.</div>`;
+  }
+  h += `<div class="acts"><button data-act="cancel">Close</button>${run ? `<button class="danger" data-act="fi-stop" data-id="${esc(x.id)}">Stop</button>`
+    : [30, 60].map(d => `<button class="${d === 30 ? "pri" : ""}" data-act="fi-run" data-id="${esc(x.id)}" data-days="${d}">${d} days</button>`).join("")}</div>`;
+  openSheet(h);
+  FI = x.id;
+  FIR = res;
+}
+let FIR = null;
+async function finderPoll(id) {
+  clearTimeout(fiTimer);
+  let r;
+  try { r = await (await fetch("api/finder", {cache: "no-store", credentials: "same-origin"})).json(); } catch (e) { return toast("no connection to the bot", true); }
+  const x = strat(id);
+  if (!x || FI !== id || $("sheet").hidden || !$("sheetbox").textContent.startsWith("Find settings")) return;
+  if (r.id !== id) return r.running ? toast(`The settings finder is busy with ${r.name}.`) : null;
+  const at = $("sheetbox").scrollTop;
+  finderSheet(x, r);
+  $("sheetbox").scrollTop = at;
+  if (r.running) fiTimer = setTimeout(() => finderPoll(id), 1500);
+}
+
+// ---------------------------------------------------------------- signal scorecard (History > Signals)
+let SCORE = null, scoreAll = false, scoreAt = 0, scoreLv = "0.75";
+async function loadScore() {
+  scoreAt = Date.now();
+  try {
+    const r = await fetch("api/score", {cache: "no-store", credentials: "same-origin"});
+    if (r.status === 200) { SCORE = await r.json(); if (tab === "log" && logView === "signals") render(); }
+  } catch (e) { /* the next look tries again */ }
+}
+const mins = m => m == null ? "-" : m < 60 ? Math.round(m) + " min" : m < 1440 ? (m / 60).toFixed(m < 600 ? 1 : 0) + " h" : "24 h";
+const ofp = (a, b) => b ? Math.round(100 * a / b) + "%" : "-";
+function scoreView() {
+  if (Date.now() - scoreAt > 30000) loadScore();
+  if (!SCORE) return `<div class="empty">Loading the signals.</div>`;
+  const c = SCORE, lv = c.levels.includes(scoreLv) ? scoreLv : c.levels[0], d = c.by[lv], a = d.all, dec = r => r.right + r.wrong;
+  if (!c.n) return `<div class="empty">No signals yet. Each signal from now on is followed for 24 hours and scored here.</div>`;
+  let h = `<div class="sub" style="margin:10px 0 6px">${c.n} signal${c.n === 1 ? "" : "s"} since ${tm(c.since)}${c.open ? ` · ${c.open} still being followed` : ""}. Each one is followed for 24 hours. How far should the price go?</div>
+    <div class="lvls">${c.levels.map(l => `<button class="small${l === lv ? " pri" : ""}" data-act="sc-lv" data-lv="${l}">${l}%</button>`).join("")}</div>`;
+  const verdict = !dec(a) ? "No signal has moved that far yet." : !a.clear ? "Not clearly different from a coin flip (50%) so far." : a.right > a.wrong ? "Better than a coin flip (50%)." : "Worse than a coin flip (50%).";
+  h += `<div class="pgrid two" style="margin-top:14px"><div><div class="k">Right way first</div><div class="v2">${ofp(a.right, dec(a))}</div><div class="sub">${a.right} of ${dec(a)} went +${lv}% before -${lv}%</div></div>
+    <div class="ra"><div class="k">Reached +${lv}% within 24 h</div><div class="v2">${ofp(a.hit, a.known)}</div><div class="sub">${a.hit} of ${a.known}</div></div></div>
+    <div class="score"><b>${verdict}</b>${a.hit ? ` The ones that got there usually took ${mins(a.mins)} and went ${a.against.toFixed(2)}% against you first (worst: ${a.worst.toFixed(1)}%).` : ""}</div>`;
+  const row = (t, r) => `<div class="item"><div class="l"><div class="t">${t}</div><div class="sub">reached ${r.hit} of ${r.known}${r.hit ? ` · ${mins(r.mins)} · ${r.against.toFixed(1)}% against first` : ""}</div></div>
+    <div class="r"><b class="${r.clear ? (r.right > r.wrong ? "good" : "bad") : ""}">${ofp(r.right, dec(r))}</b><div class="sub">${r.right} of ${dec(r)}</div></div></div>`;
+  const chip = x => `<span class="${x > 0 ? "good" : "bad"}">${x > 0 ? "Long" : "Short"}</span>`;
+  h += `<h4 class="grp">By coin · right way first</h4>` + d.coins.map(r => row(`${esc(sym(r.sym))} ${chip(r.dir)}`, r)).join("");
+  const ZN = {top: "near the top", middle: "mid-range", bottom: "near the bottom"};
+  h += `<h4 class="grp">By place in the 24 h range</h4>` + d.zones.map(r => row(`${chip(r.dir)} ${ZN[r.zone]}`, r)).join("");
+  h += `<h4 class="grp">Latest signals</h4>`;
+  for (const g of c.recent.slice(0, scoreAll ? 40 : 10)) {
+    const u = g.up[lv], w = g.dn[lv], ok = u != null && (w == null || u < w), no = w != null && !ok;
+    const res = ok ? `<span class="good">+${lv}% after ${mins(u)}</span>` : no ? `<span class="bad">-${lv}% after ${mins(w)}</span>${u != null ? `, then +${lv}% after ${mins(u)}` : ""}` : g.done ? `neither way in 24 h` : `following${g.last == null ? "" : `: ${g.last >= 0 ? "+" : ""}${g.last.toFixed(2)}%`}`;
+    h += `<div class="sigrow"><div><span class="t">${esc(sym(g.sym))} ${chip(g.dir)} <span class="sub">${px(g.px)}</span></span><span class="sub">${tm(g.t)}</span></div>
+      <div class="sub"><span>${res}</span><span class="nowrap">best +${g.best.toFixed(1)}% · worst -${g.worst.toFixed(1)}%</span></div></div>`;
+  }
+  if (c.recent.length > 10 && !scoreAll) h += `<div class="row"><button class="small" data-act="sc-all">Show the last ${c.recent.length}</button></div>`;
+  return h + `${c.err ? `<div class="sub bad">Last look at the candles failed: ${esc(c.err)}</div>` : ""}<div class="row ctl"><button class="small" data-act="sc-clear">Start again from nothing</button></div>`;
+}
+
 let BT = null, btTimer = 0, BT_WHAT = false;
 function backtestSheet(x, r) {
   const res = r && r.result, err = r && r.error, run = r && r.running;
@@ -1290,6 +1374,24 @@ const ACTIONS = {
   close: d => confirmSheet("Close this position?", `${sym(d.symbol)} ${d.side} is closed at market price.`, "Close", () => cmd("close", {symbol: d.symbol, side: d.side}), true),
   "s-edit": d => editStrategy(strat(d.id)),
   bt: async d => { backtestSheet(strat(d.id)); try { const r = await (await fetch("api/backtest", {cache: "no-store", credentials: "same-origin"})).json(); if (r.id === d.id && (r.running || r.result || r.error)) backtestPoll(d.id); } catch (e) { /* nothing yet */ } },
+  fi: d => { finderSheet(strat(d.id)); finderPoll(d.id); },
+  "fi-run": async d => {
+    const r = await post("api/finder", {id: d.id, days: +d.days});
+    if (r.status === 401) return showLogin(r.body);
+    if (r.status !== 200) return toast(r.body.error || "could not start", true);
+    finderPoll(d.id);
+  },
+  "fi-stop": async d => { await post("api/finder", {stop: true}); finderPoll(d.id); },
+  "fi-use": d => {
+    const x = strat(d.id), f = FIR && FIR.picks[+d.i] && FIR.picks[+d.i].fields;
+    if (!x || !f) return;
+    confirmSheet("Use these settings?", `${x.name} changes to: ${setLine(f).replace(/&amp;/g, "and")}. Now: ${setLine(x).replace(/&amp;/g, "and")}. A trade that is open keeps the TP and DCA step it opened with. Changing settings resets this strategy's stats.`,
+                 "Use them", () => cmd("strategy_set", {id: x.id, fields: f}), S.mode === "live" && x.trade);
+  },
+  "sc-open": () => { tab = "log"; logView = "signals"; scoreAt = 0; render(); window.scrollTo(0, 0); },
+  "sc-lv": d => { scoreLv = d.lv; render(); },
+  "sc-all": () => { scoreAll = true; render(); },
+  "sc-clear": () => confirmSheet("Start the scorecard again?", "The signals recorded so far are erased. New signals are scored from now on.", "Erase", async () => { await call("api/score", {clear: true}); loadScore(); }, true),
   "bt-run": d => backtestRun(d.id, +d.days, d.alt ? {fixed_pct: !strat(d.id).fixed_pct} : null),
   "s-add": () => addStrategy(),
   "s-new": d => newStrategy(d.kind),
